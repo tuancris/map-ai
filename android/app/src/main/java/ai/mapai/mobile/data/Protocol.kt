@@ -1,0 +1,173 @@
+package ai.mapai.mobile.data
+
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+
+/** Mirror of `src/remote/protocol.rs` in the desktop app. */
+const val PROTOCOL_VERSION = 1
+
+val ProtocolJson = Json {
+    ignoreUnknownKeys = true
+    classDiscriminator = "type"
+}
+
+@Serializable
+data class ChatSummary(
+    val id: Long,
+    val title: String,
+    val agent: String,
+    val folder: String? = null,
+    val pinned: Boolean = false,
+    val running: Boolean = false,
+    val blocked: Boolean = false,
+    val queued: Int = 0,
+    val turns: Int = 0,
+)
+
+@Serializable
+data class FileChange(val path: String, val added: Int, val removed: Int)
+
+@Serializable
+data class Turn(
+    val prompt: String,
+    val answer: String = "",
+    val tools: List<String> = emptyList(),
+    val status: String? = null,
+    val images: Int = 0,
+    val files: List<FileChange> = emptyList(),
+)
+
+@Serializable
+data class ChatView(
+    val id: Long,
+    val title: String,
+    val agent: String,
+    val folder: String? = null,
+    val running: Boolean = false,
+    val blocked: Boolean = false,
+    val queued: List<String> = emptyList(),
+    /** Index of `turns[0]` in the full history on the computer. */
+    val first: Int = 0,
+    val turns: List<Turn> = emptyList(),
+)
+
+/** A saved-server command an agent wants to run; the user must allow it. */
+@Serializable
+data class Question(
+    val id: Long,
+    val chat: Long,
+    @SerialName("chat_title") val chatTitle: String = "",
+    /** `ssh` or `db`. */
+    val kind: String,
+    val target: String,
+    val command: String,
+    /** SQL that Map AI considers read-only. */
+    @SerialName("read_only") val readOnly: Boolean = false,
+)
+
+@Serializable
+sealed interface Incoming {
+    @Serializable @SerialName("hello")
+    data class Hello(val version: Int, val computer: String) : Incoming
+
+    @Serializable @SerialName("chats")
+    data class Chats(val chats: List<ChatSummary>, val notice: String? = null) : Incoming
+
+    @Serializable @SerialName("chat")
+    data class Chat(val chat: ChatView) : Incoming
+
+    @Serializable @SerialName("delta")
+    data class Delta(val chat: Long, val turn: Int, val text: String) : Incoming
+
+    @Serializable @SerialName("answer")
+    data class Answer(val chat: Long, val turn: Int, val text: String) : Incoming
+
+    @Serializable @SerialName("tool")
+    data class Tool(val chat: Long, val turn: Int, val text: String) : Incoming
+
+    @Serializable @SerialName("status")
+    data class Status(val chat: Long, val turn: Int, val text: String? = null) : Incoming
+
+    @Serializable @SerialName("files")
+    data class Files(val chat: Long, val turn: Int, val files: List<FileChange>) : Incoming
+
+    @Serializable @SerialName("created")
+    data class Created(val chat: Long) : Incoming
+
+    /** A turn picture, base64; `null` when the computer no longer has it. */
+    @Serializable @SerialName("image")
+    data class Image(val chat: Long, val turn: Int, val index: Int, val data: String? = null) : Incoming
+
+    /** Every question waiting on the computer (empty when none). */
+    @Serializable @SerialName("questions")
+    data class Questions(val questions: List<Question>) : Incoming
+
+    @Serializable @SerialName("error")
+    data class Error(val message: String) : Incoming
+}
+
+/** Commands understood by the desktop bridge. */
+object Commands {
+    fun open(chat: Long, turns: Int) = buildJsonObject {
+        put("type", "open"); put("chat", chat); put("turns", turns)
+    }.toString()
+
+    fun close() = """{"type":"close"}"""
+
+    fun send(chat: Long, text: String, images: List<String>) = buildJsonObject {
+        put("type", "send"); put("chat", chat); put("text", text)
+        put("images", JsonArray(images.map(::JsonPrimitive)))
+    }.toString()
+
+    fun image(chat: Long, turn: Int, index: Int) = buildJsonObject {
+        put("type", "image"); put("chat", chat); put("turn", turn); put("index", index)
+    }.toString()
+
+    fun stop(chat: Long) = buildJsonObject { put("type", "stop"); put("chat", chat) }.toString()
+
+    fun unqueue(chat: Long, index: Int) = buildJsonObject {
+        put("type", "unqueue"); put("chat", chat); put("index", index)
+    }.toString()
+
+    /** [decision] is `allow`, `allow_reads` or `deny`. */
+    fun answer(id: Long, decision: String) = buildJsonObject {
+        put("type", "answer"); put("id", id); put("decision", decision)
+    }.toString()
+
+    fun newChat(like: Long?) = buildJsonObject {
+        put("type", "new_chat"); like?.let { put("like", it) }
+    }.toString()
+}
+
+/** Applies a streamed event to the open chat, mirroring `MapAi::poll`. */
+fun ChatView.apply(event: Incoming): ChatView {
+    fun edit(chat: Long, index: Int, change: (Turn) -> Turn): ChatView {
+        val at = index - first
+        if (chat != id || at !in turns.indices) return this
+        return copy(turns = turns.toMutableList().also { it[at] = change(it[at]) })
+    }
+    return when (event) {
+        is Incoming.Delta -> edit(event.chat, event.turn) { it.copy(answer = it.answer + event.text) }
+        is Incoming.Answer -> edit(event.chat, event.turn) { it.copy(answer = event.text) }
+        is Incoming.Tool -> edit(event.chat, event.turn) {
+            it.copy(tools = (it.tools + event.text.take(400)).takeLast(30))
+        }
+        is Incoming.Status -> edit(event.chat, event.turn) { it.copy(status = event.text) }
+        is Incoming.Files -> edit(event.chat, event.turn) { it.copy(files = event.files) }
+        else -> this
+    }
+}
+
+/** A fresh snapshot keeps older turns the phone already loaded. */
+fun ChatView.merge(previous: ChatView?): ChatView {
+    if (previous == null || previous.id != id || previous.first >= first) return this
+    val gap = first - previous.first
+    if (previous.turns.size < gap) return this
+    val keep = previous.turns.take(gap)
+    return copy(first = previous.first, turns = keep + turns)
+}

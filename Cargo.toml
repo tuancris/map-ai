@@ -1,0 +1,69 @@
+[package]
+name = "mach"
+version = "0.6.23"
+edition = "2021"
+rust-version = "1.89"
+
+[dependencies]
+eframe = { version = "=0.32.3", default-features = false, features = ["accesskit", "default_fonts", "glow"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tiff"] }
+base64 = "0.22"
+memmap2 = "0.9"
+sha2 = { version = "0.10", default-features = false, features = ["std"] }
+similar = "=2.7.0"
+# SSH workspace: client, SFTP, terminal emulation and the secret vault.
+russh = { version = "0.65", default-features = false, features = ["ring", "rsa", "flate2"] }
+russh-sftp = "4"
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "sync", "time", "io-util", "macros", "fs", "process"] }
+alacritty_terminal = { version = "0.26", default-features = false }
+chacha20poly1305 = "0.10"
+getrandom = "0.2"
+zeroize = "1"
+# Database workspace: native drivers (one TLS stack: rustls + ring, shared with russh).
+tokio-postgres = { version = "0.7", default-features = false, features = ["runtime"] }
+tokio-postgres-rustls = { version = "0.14", default-features = false, features = ["ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+webpki-roots = "1"
+mysql_async = { version = "0.37", default-features = false, features = ["default-rustls-ring"] }
+tiberius = { version = "0.13", default-features = false, features = ["tds73", "native-tls"] }
+tokio-util = { version = "0.7", features = ["compat"] }
+rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+bytes = "1"
+futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
+# Phone remote: WebSocket bridge over Tailscale and the pairing QR code.
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }
+qrcode = { version = "0.14", default-features = false }
+# Agent tools: decides which SQL an agent may run without asking (read-only check).
+sqlparser = { version = "0.64", default-features = false, features = ["std"] }
+
+[profile.release]
+strip = true
+lto = "fat"
+codegen-units = 1
+
+# Build scripts run on the build machine only; nothing to strip.
+[profile.release.build-override]
+strip = false
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSString", "NSURL", "NSData", "NSArray"] }
+security-framework = { version = "3", default-features = false }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSAppearance", "NSApplication", "NSOpenPanel", "NSPanel", "NSSavePanel", "NSWindow", "NSResponder", "NSPasteboard", "NSPasteboardItem", "block2"] }
+
+[target.'cfg(windows)'.dependencies]
+rfd = { version = "0.15", default-features = false }
+arboard = { version = "3.4", default-features = false, features = ["image-data"] }
+windows-sys = { version = "0.59", features = ["Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Security_Cryptography", "Win32_Foundation", "Win32_System_Time", "Win32_System_Power"] }
+
+[patch.crates-io]
+# Preserve paste events when the desktop clipboard has an image but no text.
+egui-winit = { path = "vendor/egui-winit" }

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="canvas">#FF191919</color>
+    <color name="icon_start">#FFF47B57</color>
+    <color name="icon_end">#FFE4553A</color>
+</resources>

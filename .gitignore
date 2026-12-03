@@ -1,0 +1,22 @@
+/target/
+/dist/
+.DS_Store
+
+# Installers, archives, and local credentials
+__MACOSX/
+*.exe
+*.dmg
+*.apk
+*.aab
+*.zip
+*.rar
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.pem
+.env
+.env.*
+!.env.example
+local.properties
+keystore.properties

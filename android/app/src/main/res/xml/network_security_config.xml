@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The bridge speaks plain ws:// to the computer's Tailscale address
+     (100.x.y.z). Tailscale's WireGuard tunnel already encrypts that link end
+     to end, and the app only ever connects to the host it was paired with. -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>
