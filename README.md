@@ -1,10 +1,23 @@
 # Map AI
 
-Map AI is a native Rust desktop application for Windows and macOS that brings Codex, Claude Code, Cursor Agent, and Antigravity into one workspace. Each conversation keeps its project folder, provider, account profile, and session context. The Android companion lets you continue desktop conversations from your phone over Tailscale.
+**One lightweight desktop app for AI coding, servers, and databases.**
+
+Using several AI coding tools can mean keeping several desktop apps, editors, or browser windows open, each with its own memory overhead. Map AI gives you one native Rust app for Windows and macOS. It runs **Codex, Claude Code, Cursor Agent, and Antigravity through their command-line tools** and presents their output in a desktop chat with streaming responses, file diffs, and selectable text.
+
+Map AI uses Rust and egui for the interface, with no embedded browser or Electron runtime. You get one lightweight interface to keep open throughout the day. Active CLI sessions use additional memory according to the provider and the work they are doing.
+
+[Download Map AI](https://github.com/tuancris/map-ai/releases/latest)
+
+## What you can do
+
+- **Work with multiple AI agents.** Switch providers in the same conversation and carry recent context forward. Each chat keeps its project folder, provider, account profile, and session context.
+- **Manage servers.** Open SSH terminals and transfer files over SFTP without leaving the workspace. Saved connections support SSH keys, agent authentication, or passwords.
+- **Work with databases.** Browse schemas, run SQL, inspect and edit rows, and export results. Connect directly or through an SSH tunnel, with read-only access and confirmation before writes on configured production connections.
+- **Continue from your phone.** Pair the Android companion with your desktop over Tailscale to follow and continue AI conversations.
 
 ## Download
 
-Get the Windows x64 installer, macOS disk image for your processor, or Android companion APK from [GitHub Releases](https://github.com/tuancris/map-ai/releases).
+Check [GitHub Releases](https://github.com/tuancris/map-ai/releases) for available installers and the Android companion APK.
 
 - **Windows** — Run the x64 setup executable.
 - **macOS** — Open the DMG and drag Map AI to Applications. The build is ad hoc signed.
