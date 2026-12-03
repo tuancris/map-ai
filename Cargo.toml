@@ -3,6 +3,7 @@ name = "mach"
 version = "0.6.23"
 edition = "2021"
 rust-version = "1.89"
+license = "MIT"
 
 [dependencies]
 eframe = { version = "=0.32.3", default-features = false, features = ["accesskit", "default_fonts", "glow"] }

@@ -1,10 +1,19 @@
 # Map AI
 
-**One lightweight desktop app for AI coding, servers, and databases.**
+**A lightweight desktop workspace for four AI agents, SSH, and databases.**
 
-Using several AI coding tools can mean keeping several desktop apps, editors, or browser windows open, each with its own memory overhead. Map AI gives you one native Rust app for Windows and macOS. It runs **Codex, Claude Code, Cursor Agent, and Antigravity through their command-line tools** and presents their output in a desktop chat with streaming responses, file diffs, and selectable text.
+Keep Codex, Claude Code, Cursor Agent, and Antigravity available without leaving four desktop interfaces open. Map AI runs each agent through its CLI and gives it a native desktop chat with streaming replies, image attachments, and file diffs. Switch agents in the same conversation and carry recent context forward.
 
-Map AI uses Rust and egui for the interface, with no embedded browser or Electron runtime. You get one lightweight interface to keep open throughout the day. Active CLI sessions use additional memory according to the provider and the work they are doing.
+The Windows and macOS interface is built in Rust with egui. It has no embedded browser or Electron runtime. The same window also handles SSH, SFTP, and SQL, so you can work with the agent, open a server terminal, and inspect a database from one workspace.
+
+## Memory footprint
+
+| Setup | RAM for the desktop interface | What stays open |
+| --- | ---: | --- |
+| Four separate agent apps or editors | **~4 GB** if each uses ~1 GB | Four desktop interfaces |
+| Map AI with all four agent integrations available | **~66 MiB** measured at idle on Windows | One native Map AI window |
+
+Map AI was measured on Windows x64 with a fresh profile and no agent session running, using the process's private working set. A separate check of an existing Map AI session on the same machine showed ~92 MiB for the main window. The 4 GB figure is an estimate for the scenario above. Running agent CLIs use additional RAM, and their footprint varies by provider and task.
 
 [Download Map AI](https://github.com/tuancris/map-ai/releases/latest)
 
@@ -90,3 +99,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the desktop architecture and [install
 ## Credits
 
 Map AI is maintained by [tuancris](https://github.com/tuancris). Claude Code contributed to the original desktop implementation, the Android companion and its desktop bridge, and the saved SSH and database integrations.
+
+## License
+
+Map AI is released under the [MIT License](LICENSE). Vendored dependencies retain their own license notices.
