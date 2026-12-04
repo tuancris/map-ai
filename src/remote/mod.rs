@@ -20,10 +20,14 @@ use std::{
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
-    sync::{mpsc, Arc},
+    sync::{mpsc, Arc, Mutex},
 };
+use tokio_util::sync::CancellationToken;
 
 const DEFAULT_PORT: u16 = 8765;
+
+/// SSH commands and SQL the phones are running, by (phone, job).
+type Jobs = Arc<Mutex<HashMap<(server::ClientId, u64), CancellationToken>>>;
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default)]
@@ -56,6 +60,8 @@ pub struct Remote {
     qr: Option<(String, eframe::egui::TextureHandle)>,
     /// Last settings error, shown in the panel.
     error: Option<String>,
+    jobs: Jobs,
+    pending_jobs: HashMap<(server::ClientId, u64), (std::time::Instant, protocol::Command)>,
 }
 
 impl Remote {
@@ -82,6 +88,8 @@ impl Remote {
                 .unwrap_or_else(|_| "Map AI".into()),
             qr: None,
             error: None,
+            jobs: Jobs::default(),
+            pending_jobs: HashMap::new(),
         };
         if remote.config.enabled {
             remote.start();
@@ -153,6 +161,10 @@ impl Remote {
 
     fn stop(&mut self) {
         self.server = None;
+        self.pending_jobs.clear();
+        for (_, job) in self.jobs.lock().unwrap_or_else(|p| p.into_inner()).drain() {
+            job.cancel();
+        }
         self.sent.clear();
         self.list_sent = 0;
         self.questions_sent = None;

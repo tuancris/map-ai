@@ -1,6 +1,7 @@
 package ai.mapai.mobile.ui
 
 import ai.mapai.mobile.data.Question
+import ai.mapai.mobile.data.Incoming
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -32,23 +33,62 @@ fun questionHeading(question: Question) =
  */
 @Composable
 fun QuestionDialog(question: Question, waiting: Int, onAnswer: (String) -> Unit) {
+    ConfirmCommand(
+        title = questionHeading(question),
+        kind = question.kind,
+        target = question.target,
+        command = question.command,
+        chatTitle = question.chatTitle,
+        readOnly = question.readOnly,
+        waiting = waiting,
+        onAllowReads = if (question.kind == "db") ({ onAnswer("allow_reads") }) else null,
+        onAllow = { onAnswer("allow") },
+        onDeny = { onAnswer("deny") },
+    )
+}
+
+@Composable
+fun QuestionDialog(question: Incoming.JobQuestion, onAnswer: (Boolean) -> Unit) {
+    ConfirmCommand(
+        title = if (question.kind == "ssh") "Xác nhận lệnh SSH" else "Xác nhận lệnh SQL",
+        kind = question.kind,
+        target = question.target,
+        command = question.command,
+        onAllow = { onAnswer(true) },
+        onDeny = { onAnswer(false) },
+    )
+}
+
+@Composable
+private fun ConfirmCommand(
+    title: String,
+    kind: String,
+    target: String,
+    command: String,
+    chatTitle: String = "",
+    readOnly: Boolean? = null,
+    waiting: Int = 1,
+    onAllowReads: (() -> Unit)? = null,
+    onAllow: () -> Unit,
+    onDeny: () -> Unit,
+) {
     val p = MapAi.colors
     AlertDialog(
         onDismissRequest = {},
         properties = DialogProperties(dismissOnBackPress = false, dismissOnClickOutside = false),
-        title = { Text(questionHeading(question), style = MaterialTheme.typography.titleMedium) },
+        title = { Text(title, style = MaterialTheme.typography.titleMedium) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                if (question.chatTitle.isNotBlank()) {
-                    Text("Từ chat: ${question.chatTitle}", style = MaterialTheme.typography.bodySmall, color = p.muted)
+                if (chatTitle.isNotBlank()) {
+                    Text("Từ chat: ${chatTitle}", style = MaterialTheme.typography.bodySmall, color = p.muted)
                 }
                 Text(
-                    (if (question.kind == "ssh") "Máy chủ: " else "CSDL: ") + question.target,
+                    (if (kind == "ssh") "Máy chủ: " else "CSDL: ") + target,
                     style = MaterialTheme.typography.bodyMedium,
                     color = p.ink,
                 )
-                if (question.kind == "db") {
-                    if (question.readOnly) {
+                if (kind == "db" && readOnly != null) {
+                    if (readOnly) {
                         Text("Câu lệnh chỉ đọc (SELECT)", style = MaterialTheme.typography.bodySmall, color = p.success)
                     } else {
                         Text(
@@ -60,7 +100,7 @@ fun QuestionDialog(question: Question, waiting: Int, onAnswer: (String) -> Unit)
                 }
                 SelectionContainer {
                     Text(
-                        question.command,
+                        command,
                         style = Mono,
                         color = p.ink,
                         modifier = Modifier
@@ -75,14 +115,14 @@ fun QuestionDialog(question: Question, waiting: Int, onAnswer: (String) -> Unit)
                 if (waiting > 1) {
                     Text("Còn ${waiting - 1} lệnh khác đang chờ.", style = MaterialTheme.typography.bodySmall, color = p.faint)
                 }
-                if (question.kind == "db") {
-                    TextButton(onClick = { onAnswer("allow_reads") }, modifier = Modifier.fillMaxWidth()) {
+                if (onAllowReads != null) {
+                    TextButton(onClick = onAllowReads, modifier = Modifier.fillMaxWidth()) {
                         Text("Cho phép + tự chạy lệnh chỉ đọc trong chat này")
                     }
                 }
             }
         },
-        confirmButton = { Button(onClick = { onAnswer("allow") }) { Text("Cho phép") } },
-        dismissButton = { OutlinedButton(onClick = { onAnswer("deny") }) { Text("Từ chối") } },
+        confirmButton = { Button(onClick = onAllow) { Text("Cho phép") } },
+        dismissButton = { OutlinedButton(onClick = onDeny) { Text("Từ chối") } },
     )
 }

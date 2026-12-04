@@ -29,6 +29,20 @@ class ProtocolTest {
     }
 
     @Test
+    fun workspacePreservesTheExactCommandAndSqlNulls() {
+        val question = decode(
+            """{"type":"job_question","job":8,"kind":"ssh","target":"test","command":"ls -la"}""",
+        ) as Incoming.JobQuestion
+        assertEquals("ls -la", question.command)
+        assertEquals("""{"type":"approve_job","job":8,"allow":false}""", Commands.approveJob(8, false))
+        val db = decode(
+            """{"type":"db_result","job":9,"result":{"sets":[{"columns":["a"],"numeric":[false],"rows":[[null]],""" +
+                """"affected":null,"command":"SELECT","more":false}],"notices":[],"elapsed_ms":1,"cut":false},"error":null}""",
+        ) as Incoming.DbResult
+        assertEquals(listOf(listOf<String?>(null)), db.result?.sets?.single()?.rows)
+    }
+
+    @Test
     fun streamingEventsUpdateOnlyTheirTurn() {
         val view = ChatView(id = 9, title = "t", agent = "Codex", first = 10, turns = listOf(Turn("a"), Turn("b")))
         val streamed = view

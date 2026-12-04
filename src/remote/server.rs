@@ -51,6 +51,10 @@ struct Client {
 }
 
 impl Hub {
+    pub fn contains(&self, client: ClientId) -> bool {
+        self.lock().contains_key(&client)
+    }
+
     pub fn len(&self) -> usize {
         self.lock().len()
     }

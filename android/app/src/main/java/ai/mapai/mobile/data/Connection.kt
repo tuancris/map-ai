@@ -64,6 +64,31 @@ class Connection(
     private val _questions = MutableStateFlow<List<Question>>(emptyList())
     val questions: StateFlow<List<Question>> = _questions.asStateFlow()
 
+    private val _workspaceVersion = MutableStateFlow(0)
+    val workspaceVersion = _workspaceVersion.asStateFlow()
+
+    private val _hosts = MutableStateFlow<List<SavedHost>?>(null)
+    val hosts = _hosts.asStateFlow()
+
+    private val _databases = MutableStateFlow<List<SavedDatabase>?>(null)
+    val databases = _databases.asStateFlow()
+
+    private val _history = MutableStateFlow<Incoming.SshHistory?>(null)
+    val history = _history.asStateFlow()
+
+    private val _job = MutableStateFlow<Long?>(null)
+    val job = _job.asStateFlow()
+
+    private val _jobQuestion = MutableStateFlow<Incoming.JobQuestion?>(null)
+    val jobQuestion = _jobQuestion.asStateFlow()
+
+    private val _sshResult = MutableStateFlow<Incoming.SshResult?>(null)
+    val sshResult = _sshResult.asStateFlow()
+
+    private val _dbResult = MutableStateFlow<Incoming.DbResult?>(null)
+    val dbResult = _dbResult.asStateFlow()
+
+    private var nextJob = 0L
     private val _errors = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val errors: SharedFlow<String> = _errors
 
@@ -77,7 +102,7 @@ class Connection(
     /** Picture requests waiting for the computer, touched only on the main thread. */
     private val images = HashMap<ImageKey, CompletableDeferred<String?>>()
 
-    private val inbox = Channel<Incoming>(Channel.UNLIMITED)
+    private val inbox = Channel<Pair<WebSocket, Incoming>>(Channel.UNLIMITED)
     private var pairing: Pairing? = null
     @Volatile private var socket: WebSocket? = null
     private var retry: Job? = null
@@ -92,10 +117,15 @@ class Connection(
     @Volatile private var lastHeard = 0L
 
     init {
-        scope.launch { for (message in inbox) handle(message) }
+        scope.launch {
+            for ((source, message) in inbox) {
+                if (source === socket && _phase.value == Phase.Online) handle(message)
+            }
+        }
     }
 
     fun connect(pairing: Pairing) {
+        if (this.pairing != pairing) clearWorkspace()
         this.pairing = pairing
         attempt = 0
         reconnect()
@@ -106,6 +136,7 @@ class Connection(
         retry?.cancel()
         socket?.close(1000, null)
         socket = null
+        clearWorkspace()
         _phase.value = Phase.Idle
         _chats.value = emptyList()
         _open.value = null
@@ -173,6 +204,54 @@ class Connection(
         return sent
     }
 
+    fun loadSshHosts() = send(Commands.sshHosts())
+    fun loadSshHistory(host: Long) = send(Commands.sshHistory(host))
+    fun loadDatabases() = send(Commands.dbConnections())
+
+    fun runSsh(host: Long, command: String, cwd: String): Long? =
+        startJob { Commands.runSsh(it, host, command, cwd) }
+
+    fun runDb(connection: Long, database: String, sql: String): Long? =
+        startJob { Commands.runDb(it, connection, database, sql) }
+
+    fun approveJob(job: Long, allow: Boolean) {
+        if (_jobQuestion.value?.job == job && send(Commands.approveJob(job, allow))) {
+            _jobQuestion.value = null
+        }
+    }
+
+    fun cancelJob(job: Long) = send(Commands.cancelJob(job))
+
+    private fun startJob(command: (Long) -> String): Long? {
+        if (_job.value != null || _workspaceVersion.value < 2) return null
+        val id = ++nextJob
+        if (!send(command(id))) return null
+        _job.value = id
+        return id
+    }
+
+    private fun finishJob() {
+        _job.value = null
+        _jobQuestion.value = null
+    }
+
+    private fun loseWorkspaceLink() {
+        if (_job.value != null) {
+            _errors.tryEmit("Mất kết nối trước khi nhận kết quả. Hãy kiểm tra trạng thái lệnh trước khi chạy lại.")
+        }
+        finishJob()
+        _workspaceVersion.value = 0
+    }
+
+    private fun clearWorkspace() {
+        loseWorkspaceLink()
+        _hosts.value = null
+        _databases.value = null
+        _history.value = null
+        _sshResult.value = null
+        _dbResult.value = null
+    }
+
     private fun send(text: String, quiet: Boolean = false): Boolean {
         // A dead socket still accepts writes and drops them later; reconnect
         // instead, so the composer keeps the message for another try.
@@ -192,6 +271,7 @@ class Connection(
         val pairing = pairing ?: return
         retry?.cancel()
         socket?.cancel()
+        loseWorkspaceLink()
         _phase.value = Phase.Connecting
         val request = Request.Builder()
             .url(pairing.url)
@@ -215,6 +295,7 @@ class Connection(
         when (message) {
             is Incoming.Hello -> {
                 _computer.value = message.computer
+                _workspaceVersion.value = message.version
                 if (message.version > PROTOCOL_VERSION) {
                     _errors.tryEmit("Map AI trên máy tính mới hơn app này. Hãy cập nhật app.")
                 }
@@ -237,6 +318,25 @@ class Connection(
                 ?.complete(message.data)
             is Incoming.Created -> _created.tryEmit(message.chat)
             is Incoming.Questions -> _questions.value = message.questions
+            is Incoming.SshHosts -> _hosts.value = message.hosts
+            is Incoming.SshHistory -> _history.value = message
+            is Incoming.DbConnections -> _databases.value = message.connections
+            is Incoming.JobQuestion -> if (_job.value == message.job) {
+                _jobQuestion.value = message
+            }
+            is Incoming.JobError -> if (_job.value == message.job) {
+                finishJob()
+                _errors.tryEmit(message.message)
+            }
+            is Incoming.SshResult -> if (_job.value == message.job) {
+                _sshResult.value = message
+                finishJob()
+                loadSshHistory(message.host)
+            }
+            is Incoming.DbResult -> if (_job.value == message.job) {
+                _dbResult.value = message
+                finishJob()
+            }
             is Incoming.Error -> _errors.tryEmit(message.message)
             else -> _open.update { it?.apply(message) }
         }
@@ -263,7 +363,7 @@ class Connection(
             lastHeard = clock()
             if (text == HEARTBEAT) return
             val message = runCatching { ProtocolJson.decodeFromString<Incoming>(text) }.getOrNull()
-            if (message != null) inbox.trySend(message)
+            if (message != null) inbox.trySend(webSocket to message)
         }
 
         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
@@ -272,6 +372,7 @@ class Connection(
 
         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) = onMain(webSocket) {
             dropImageRequests()
+            loseWorkspaceLink()
             // The computer re-sends the waiting questions after reconnecting.
             _questions.value = emptyList()
             _phase.value = Phase.Offline
@@ -280,6 +381,7 @@ class Connection(
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) = onMain(webSocket) {
             dropImageRequests()
+            loseWorkspaceLink()
             _questions.value = emptyList()
             if (response?.code == 401) {
                 _phase.value = Phase.Unauthorized

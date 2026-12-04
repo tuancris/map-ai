@@ -9,7 +9,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
 /** Mirror of `src/remote/protocol.rs` in the desktop app. */
-const val PROTOCOL_VERSION = 1
+const val PROTOCOL_VERSION = 2
 
 val ProtocolJson = Json {
     ignoreUnknownKeys = true
@@ -71,6 +71,37 @@ data class Question(
 )
 
 @Serializable
+data class SavedHost(val id: Long, val title: String, val target: String, val group: String)
+
+@Serializable
+data class SavedDatabase(
+    val id: Long,
+    val title: String,
+    val subtitle: String,
+    val engine: String,
+    val database: String,
+    @SerialName("read_only") val readOnly: Boolean,
+)
+
+@Serializable
+data class QueryResult(
+    val sets: List<QuerySet>,
+    val notices: List<String>,
+    @SerialName("elapsed_ms") val elapsedMs: Long,
+    val cut: Boolean,
+)
+
+@Serializable
+data class QuerySet(
+    val columns: List<String>,
+    val numeric: List<Boolean>,
+    val rows: List<List<String?>>,
+    val affected: Long?,
+    val command: String,
+    val more: Boolean,
+)
+
+@Serializable
 sealed interface Incoming {
     @Serializable @SerialName("hello")
     data class Hello(val version: Int, val computer: String) : Incoming
@@ -107,6 +138,36 @@ sealed interface Incoming {
     @Serializable @SerialName("questions")
     data class Questions(val questions: List<Question>) : Incoming
 
+    @Serializable @SerialName("ssh_hosts")
+    data class SshHosts(val hosts: List<SavedHost>) : Incoming
+
+    @Serializable @SerialName("ssh_history")
+    data class SshHistory(val host: Long, val commands: List<String>) : Incoming
+
+    @Serializable @SerialName("ssh_result")
+    data class SshResult(
+        val job: Long,
+        val host: Long,
+        val output: String,
+        val status: String?,
+        val cwd: String?,
+        val cut: Boolean,
+        val stopped: String?,
+        val error: String?,
+    ) : Incoming
+
+    @Serializable @SerialName("db_connections")
+    data class DbConnections(val connections: List<SavedDatabase>) : Incoming
+
+    @Serializable @SerialName("db_result")
+    data class DbResult(val job: Long, val result: QueryResult?, val error: String?) : Incoming
+
+    @Serializable @SerialName("job_question")
+    data class JobQuestion(val job: Long, val kind: String, val target: String, val command: String) : Incoming
+
+    @Serializable @SerialName("job_error")
+    data class JobError(val job: Long, val message: String) : Incoming
+
     @Serializable @SerialName("error")
     data class Error(val message: String) : Incoming
 }
@@ -137,6 +198,42 @@ object Commands {
     /** [decision] is `allow`, `allow_reads` or `deny`. */
     fun answer(id: Long, decision: String) = buildJsonObject {
         put("type", "answer"); put("id", id); put("decision", decision)
+    }.toString()
+
+    fun sshHosts() = """{"type":"ssh_hosts"}"""
+
+    fun sshHistory(host: Long) = buildJsonObject {
+        put("type", "ssh_history")
+        put("host", host)
+    }.toString()
+
+    fun runSsh(job: Long, host: Long, command: String, cwd: String) = buildJsonObject {
+        put("type", "ssh_run")
+        put("job", job)
+        put("host", host)
+        put("command", command)
+        put("cwd", cwd)
+    }.toString()
+
+    fun dbConnections() = """{"type":"db_connections"}"""
+
+    fun runDb(job: Long, connection: Long, database: String, sql: String) = buildJsonObject {
+        put("type", "db_run")
+        put("job", job)
+        put("connection", connection)
+        put("database", database)
+        put("sql", sql)
+    }.toString()
+
+    fun approveJob(job: Long, allow: Boolean) = buildJsonObject {
+        put("type", "approve_job")
+        put("job", job)
+        put("allow", allow)
+    }.toString()
+
+    fun cancelJob(job: Long) = buildJsonObject {
+        put("type", "cancel")
+        put("job", job)
     }.toString()
 
     fun newChat(like: Long?) = buildJsonObject {

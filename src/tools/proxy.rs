@@ -13,10 +13,7 @@ use std::{
     thread,
 };
 
-const INSTRUCTIONS: &str = "Các công cụ này chạy lệnh trên máy chủ SSH và cơ sở dữ liệu người dùng đã lưu trong Map AI. \
-Mật khẩu do Map AI giữ, bạn chỉ cần gọi theo tên. Mỗi lệnh SSH và mỗi câu SQL đều phải được người dùng bấm cho phép \
-(trừ SQL chỉ đọc khi người dùng đã bật tự chạy), nên có thể phải chờ. Hãy gom việc vào ít lệnh, nêu rõ mục đích, \
-và không dùng ssh/psql/mysql trong terminal để vượt qua bước cho phép. Nếu người dùng từ chối, dừng lại và hỏi họ.";
+const INSTRUCTIONS: &str = "Các công cụ này chạy lệnh trên máy chủ SSH và cơ sở dữ liệu người dùng đã lưu trong Map AI. Mật khẩu do Map AI giữ, bạn chỉ cần gọi theo tên. Tin nhắn gửi từ máy tính: lệnh chạy ngay, không hỏi lại, nên trước khi xoá/sửa dữ liệu, khởi động lại dịch vụ hay làm việc khó hoàn tác mà người dùng chưa yêu cầu rõ, hãy hỏi họ trong chat. Tin nhắn gửi từ điện thoại: mỗi lệnh SSH và mỗi câu SQL phải được người dùng bấm cho phép (trừ SQL chỉ đọc khi họ đã bật tự chạy), nên có thể phải chờ. Hãy gom việc vào ít lệnh, nêu rõ mục đích, và không dùng ssh/psql/mysql trong terminal để vượt qua Map AI. Nếu người dùng từ chối, dừng lại và hỏi họ.";
 
 fn tools() -> Value {
     json!([
@@ -29,7 +26,7 @@ fn tools() -> Value {
         {
             "name": "ssh_exec",
             "description": "Chạy một lệnh shell trên máy chủ SSH đã lưu (không có TTY, không nhập được mật khẩu như sudo). \
-Người dùng phải cho phép từng lệnh. Trả về mã thoát, stdout và stderr.",
+Với tin nhắn từ điện thoại, người dùng phải cho phép từng lệnh. Trả về mã thoát, stdout và stderr.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -50,7 +47,7 @@ Người dùng phải cho phép từng lệnh. Trả về mã thoát, stdout và
         },
         {
             "name": "db_query",
-            "description": "Chạy SQL trên kết nối CSDL đã lưu. Người dùng phải cho phép (SQL chỉ đọc có thể tự chạy nếu họ đã bật). \
+            "description": "Chạy SQL trên kết nối CSDL đã lưu. Với tin nhắn từ điện thoại, người dùng phải cho phép (SQL chỉ đọc có thể tự chạy nếu họ đã bật). \
 Trả về tối đa 200 dòng, các cột cách nhau bằng tab. Một lần gọi nên là một câu lệnh.",
             "inputSchema": {
                 "type": "object",

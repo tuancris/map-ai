@@ -25,6 +25,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 /// Output kept per stream; agents read more than enough in this.
@@ -33,9 +34,29 @@ const ROW_LIMIT: usize = 200;
 const CELL_LIMIT: usize = 400;
 const RESULT_LIMIT: usize = 60 * 1024;
 const CLIENT_IDLE: Duration = Duration::from_secs(5 * 60);
+/// Output the phone's SSH screen keeps per command.
+const PHONE_OUTPUT: usize = 512 * 1024;
+/// Rows the phone's database screen shows per result.
+pub const PHONE_ROWS: usize = 500;
+/// Printed after a phone command with its exit code and folder.
+const CWD_MARK: &[u8] = b"\x1eMAPAI-CWD:";
 
-/// (connection, database, read-only) → client kept warm between queries.
-type Clients = HashMap<(u64, String, bool), (Arc<Client>, Instant)>;
+/// (connection, database, read-only, for the phone) → client kept warm
+/// between queries. Agents and the phone never share a session.
+type ClientKey = (u64, String, bool, bool);
+type Clients = HashMap<ClientKey, (Arc<Client>, Instant)>;
+
+/// What a command typed on the phone printed.
+pub struct ShellOutput {
+    /// stdout and stderr in the order they arrived.
+    pub output: String,
+    pub status: Option<String>,
+    /// Folder the shell ended in; the next command starts there.
+    pub cwd: Option<String>,
+    pub cut: bool,
+    /// Why it ended early (stopped by the user, too slow).
+    pub stopped: Option<String>,
+}
 
 pub struct Runner {
     root: PathBuf,
@@ -105,6 +126,16 @@ impl Runner {
             clients: Mutex::default(),
             log: Mutex::default(),
         }
+    }
+
+    /// Saved SSH servers, for the phone.
+    pub fn hosts(&self) -> Vec<Host> {
+        Hosts::load(&self.root).hosts
+    }
+
+    /// Saved database connections, for the phone.
+    pub fn connections(&self) -> Vec<Connection> {
+        Connections::load(&self.root).list
     }
 
     pub fn list_hosts(&self) -> String {
@@ -235,9 +266,119 @@ impl Runner {
         })
     }
 
+    /// Runs a command typed on the phone in folder `cwd` (empty: home).
+    /// The shell reports its exit code and final folder after the output,
+    /// so `cd` carries over to the next command like in a terminal.
+    pub fn phone_shell(
+        &self,
+        host_id: u64,
+        command: &str,
+        cwd: &str,
+        timeout: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<ShellOutput, String> {
+        let target = self.ssh_target(host_id)?;
+        let script = shell_script(command, cwd);
+        let events = disconnected_events();
+        let ctx = self.ctx.clone();
+        conn::runtime().block_on(async move {
+            let session = conn::connect(&target, &events, &ctx).await.map_err(|error| {
+                format!("{error}\nNếu máy chủ mới hoặc cần mã xác thực, hãy mở nó một lần trong màn hình SSH trên máy tính.")
+            })?;
+            let mut output = Vec::new();
+            let mut tail = Vec::new();
+            let mut status = None;
+            let mut cut = false;
+            let stopped = {
+                let run = async {
+                    let mut channel = session.channel_open_session().await.map_err(|e| conn::describe(&e))?;
+                    channel.exec(true, script.as_str()).await.map_err(|e| conn::describe(&e))?;
+                    // Nothing can be typed into it: commands reading stdin end instead of hanging.
+                    let _ = channel.eof().await;
+                    while let Some(message) = channel.wait().await {
+                        let data = match &message {
+                            ChannelMsg::Data { data } => {
+                                tail.extend_from_slice(data);
+                                let extra = tail.len().saturating_sub(4096);
+                                tail.drain(..extra);
+                                &data[..]
+                            }
+                            ChannelMsg::ExtendedData { data, .. } => &data[..],
+                            ChannelMsg::ExitStatus { exit_status } => {
+                                status = Some(exit_status.to_string());
+                                continue;
+                            }
+                            ChannelMsg::ExitSignal { signal_name, .. } => {
+                                status = Some(format!("tín hiệu {signal_name:?}"));
+                                continue;
+                            }
+                            _ => continue,
+                        };
+                        let room = PHONE_OUTPUT.saturating_sub(output.len());
+                        cut |= data.len() > room;
+                        output.extend_from_slice(&data[..data.len().min(room)]);
+                    }
+                    Ok::<_, String>(())
+                };
+                tokio::select! {
+                    done = run => { done?; None }
+                    _ = cancel.cancelled() => Some("Đã dừng lệnh.".to_owned()),
+                    _ = tokio::time::sleep(timeout) => Some(format!("Lệnh chạy quá {} giây nên đã bị dừng.", timeout.as_secs())),
+                }
+            };
+            let _ = session.disconnect(Disconnect::ByApplication, "", "en").await;
+            let mark = take_mark(&mut output).or_else(|| take_mark(&mut tail));
+            let (status, cwd) = match mark {
+                Some((code, folder)) => (Some(code), Some(folder)),
+                None => (status, None),
+            };
+            let output = String::from_utf8_lossy(&output).replace("\r\n", "\n");
+            Ok(ShellOutput { output, status, cwd, cut, stopped })
+        })
+    }
+
+    /// Runs SQL typed on the phone and returns the rows themselves.
+    pub fn phone_query(
+        &self,
+        connection: u64,
+        database: &str,
+        sql: &str,
+        timeout: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<Outcome, String> {
+        let connection = Connections::load(&self.root)
+            .get(connection)
+            .cloned()
+            .ok_or("Kết nối CSDL này đã bị xoá trên máy tính.")?;
+        let database = if database.trim().is_empty() { connection.initial_database() } else { database.trim().to_owned() };
+        let target = DbTarget { family: connection.family(), connection, database };
+        let read_only = target.connection.read_only;
+        let key = (target.connection.id, target.database.clone(), read_only, true);
+        let client = self.client(&target, read_only, &key)?;
+        let result = conn::runtime().block_on(async {
+            let outcome = tokio::select! {
+                outcome = client.run(sql, PHONE_ROWS) => outcome,
+                _ = cancel.cancelled() => {
+                    let _ = client.canceller().cancel().await;
+                    Err("Đã dừng câu lệnh.".to_owned())
+                }
+                _ = tokio::time::sleep(timeout) => {
+                    let _ = client.canceller().cancel().await;
+                    Err(format!("Câu lệnh chạy quá {} giây nên đã bị huỷ.", timeout.as_secs()))
+                }
+            };
+            client.finish().await;
+            outcome
+        });
+        if result.is_err() {
+            self.clients.lock().unwrap_or_else(|p| p.into_inner()).remove(&key);
+        }
+        result
+    }
+
     pub fn db_query(&self, target: &DbTarget, sql: &str, read_only: bool, timeout: Duration) -> Result<String, String> {
         let read_only = read_only || target.connection.read_only;
-        let key = (target.connection.id, target.database.clone(), read_only);
+        let key = (target.connection.id, target.database.clone(), read_only, false);
         let client = self.client(target, read_only, &key)?;
         let wrap = read_only && target.family == Family::SqlServer;
         let result = conn::runtime().block_on(async {
@@ -269,7 +410,7 @@ impl Runner {
         }
     }
 
-    fn client(&self, target: &DbTarget, read_only: bool, key: &(u64, String, bool)) -> Result<Arc<Client>, String> {
+    fn client(&self, target: &DbTarget, read_only: bool, key: &ClientKey) -> Result<Arc<Client>, String> {
         {
             let mut clients = self.clients.lock().unwrap_or_else(|p| p.into_inner());
             clients.retain(|_, (_, used)| used.elapsed() < CLIENT_IDLE);
@@ -297,7 +438,7 @@ impl Runner {
             connect_timeout: Duration::from_secs(connection.timeout_secs.max(3) as u64),
             init_sql: connection.init_sql.clone(),
             read_only,
-            application_name: "Map AI agent".into(),
+            application_name: if key.3 { "Map AI mobile" } else { "Map AI agent" }.into(),
         };
         let ssh = match connection.ssh_host {
             Some(host) if connection.family() != Family::Sqlite => Some((host, self.ssh_target(host)?)),
@@ -349,6 +490,29 @@ impl Runner {
             }
         }
     }
+}
+
+/// `command` run from `cwd`, followed by the exit code and final folder.
+fn shell_script(command: &str, cwd: &str) -> String {
+    let mut script = String::new();
+    if !cwd.is_empty() {
+        script.push_str(&format!("cd '{}' 2>/dev/null\n", cwd.replace('\'', "'\\''")));
+    }
+    script.push_str(command.trim_end());
+    // `$?` is read before printf runs, so it is the command's exit code.
+    script.push_str("\nprintf '\\036MAPAI-CWD:%s:%s\\036' \"$?\" \"$PWD\"\n");
+    script
+}
+
+/// Removes the last exit-code/folder mark from `output`.
+fn take_mark(output: &mut Vec<u8>) -> Option<(String, String)> {
+    let start = output.windows(CWD_MARK.len()).rposition(|window| window == CWD_MARK)?;
+    let body = start + CWD_MARK.len();
+    let end = body + output[body..].iter().position(|&b| b == 0x1e)?;
+    let text = String::from_utf8_lossy(&output[body..end]).into_owned();
+    output.drain(start..=end);
+    let (code, folder) = text.split_once(':')?;
+    Some((code.to_owned(), folder.to_owned()))
 }
 
 fn keep(buffer: &mut Vec<u8>, data: &[u8]) {
@@ -427,6 +591,18 @@ fn format_outcome(outcome: &Outcome) -> String {
 mod tests {
     use super::*;
     use crate::db::driver::{Column, ResultSet};
+
+    #[test]
+    fn phone_commands_report_code_and_folder() {
+        let script = shell_script("cd /tmp && ls", "/home/it's me");
+        assert_eq!(script, "cd '/home/it'\\''s me' 2>/dev/null\ncd /tmp && ls\nprintf '\\036MAPAI-CWD:%s:%s\\036' \"$?\" \"$PWD\"\n");
+        assert!(!shell_script("pwd", "").starts_with("cd"));
+        let mut output = b"a.txt\nb.txt\n\x1eMAPAI-CWD:2:/var/log\x1e".to_vec();
+        assert_eq!(take_mark(&mut output), Some(("2".into(), "/var/log".into())));
+        assert_eq!(output, b"a.txt\nb.txt\n");
+        let mut plain = b"no mark".to_vec();
+        assert_eq!(take_mark(&mut plain), None);
+    }
 
     #[test]
     fn results_read_as_tab_separated_text() {

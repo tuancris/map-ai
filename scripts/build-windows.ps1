@@ -54,7 +54,8 @@ $setup = Join-Path $out $setupName
 Write-Host '-- makensis' -ForegroundColor Cyan
 & $makensis -V2 -INPUTCHARSET UTF8 "-DVERSION=$version" "-DAPP_EXE=$staged" "-DOUT_FILE=$setup" (Join-Path $root 'installer\windows\MapAI.nsi')
 if ($LASTEXITCODE -ne 0) { throw "makensis lỗi (mã $LASTEXITCODE)" }
-Get-ChildItem $out -Filter 'MapAI-Setup-*-x64.exe' | Where-Object { $_.Name -ne $setupName } | Remove-Item -Force
+Get-ChildItem $out -Filter 'MapAI-Setup-*-x64.exe' | Where-Object { $_.Name -ne $setupName } |
+    Sort-Object LastWriteTime -Descending | Select-Object -Skip 1 | Remove-Item -Force
 Set-Content -Path (Join-Path $out 'latest-version') -Value $version -Encoding ascii
 
 # Publish to the in-app update feed. Installer first, version file last, so the
@@ -62,7 +63,8 @@ Set-Content -Path (Join-Path $out 'latest-version') -Value $version -Encoding as
 $feed = Join-Path $env:APPDATA 'Mach\updates'
 New-Item -ItemType Directory -Force -Path $feed | Out-Null
 Copy-Item $setup (Join-Path $feed $setupName) -Force
-Get-ChildItem $feed -Filter 'MapAI-Setup-*-x64.exe' | Where-Object { $_.Name -ne $setupName } | Remove-Item -Force
+Get-ChildItem $feed -Filter 'MapAI-Setup-*-x64.exe' | Where-Object { $_.Name -ne $setupName } |
+    Sort-Object LastWriteTime -Descending | Select-Object -Skip 1 | Remove-Item -Force
 Set-Content -Path (Join-Path $feed 'latest-version') -Value $version -Encoding ascii
 
 Write-Host ''

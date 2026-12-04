@@ -9,7 +9,8 @@ use crate::store::{Chat, Turn};
 use serde::{Deserialize, Serialize};
 
 /// Bumped when a change would break older phone apps.
-pub const VERSION: u32 = 1;
+/// 2: SSH and database screens on the phone.
+pub const VERSION: u32 = 2;
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -44,6 +45,34 @@ pub enum Command {
     /// Allows or refuses an agent's SSH / SQL command (`allow`,
     /// `allow_reads`, `deny`), like the desktop dialog.
     Answer { id: u64, decision: String },
+    /// Saved SSH servers for the phone's SSH screen.
+    SshHosts,
+    /// Commands typed earlier on `host` (desktop terminal and phone).
+    SshHistory { host: u64 },
+    /// Runs one command typed on the phone; `job` is chosen by the phone
+    /// and comes back in [`Outgoing::SshResult`].
+    SshRun {
+        job: u64,
+        host: u64,
+        command: String,
+        /// Folder of the previous command (empty: home).
+        #[serde(default)]
+        cwd: String,
+    },
+    /// Saved database connections for the phone's database screen.
+    DbConnections,
+    DbRun {
+        job: u64,
+        connection: u64,
+        /// Empty: the connection's default database.
+        #[serde(default)]
+        database: String,
+        sql: String,
+    },
+    /// Confirms the exact staged command from this phone.
+    ApproveJob { job: u64, allow: bool },
+    /// Stops a running `ssh_run` or `db_run`.
+    Cancel { job: u64 },
 }
 
 #[derive(Serialize)]
@@ -102,9 +131,144 @@ pub enum Outgoing<'a> {
     Questions {
         questions: Vec<QuestionView<'a>>,
     },
+    SshHosts {
+        hosts: Vec<HostView>,
+    },
+    /// Newest first.
+    SshHistory {
+        host: u64,
+        commands: Vec<String>,
+    },
+    SshResult {
+        job: u64,
+        host: u64,
+        output: String,
+        /// Exit code, or `None` when unknown (stopped, connection lost).
+        status: Option<String>,
+        /// Folder for the next command.
+        cwd: Option<String>,
+        /// Output was longer than the phone keeps.
+        cut: bool,
+        /// Why the command ended early.
+        stopped: Option<String>,
+        /// Could not run at all (connection, unknown host).
+        error: Option<String>,
+    },
+    JobQuestion {
+        job: u64,
+        kind: &'static str,
+        target: String,
+        command: &'a str,
+    },
+    JobError {
+        job: u64,
+        message: &'a str,
+    },
+    DbConnections {
+        connections: Vec<ConnectionView>,
+    },
+    DbResult {
+        job: u64,
+        result: Option<QueryView>,
+        error: Option<String>,
+    },
     Error {
         message: &'a str,
     },
+}
+
+#[derive(Serialize)]
+pub struct HostView {
+    pub id: u64,
+    pub title: String,
+    /// `user@address` (with `:port` when not 22).
+    pub target: String,
+    pub group: String,
+}
+
+#[derive(Serialize)]
+pub struct ConnectionView {
+    pub id: u64,
+    pub title: String,
+    pub subtitle: String,
+    pub engine: &'static str,
+    /// Default database (empty for SQLite and engines without one).
+    pub database: String,
+    pub read_only: bool,
+}
+
+#[derive(Serialize, Default)]
+pub struct QueryView {
+    pub sets: Vec<SetView>,
+    pub notices: Vec<String>,
+    pub elapsed_ms: u64,
+    /// Rows or long cells were dropped to keep the message small.
+    pub cut: bool,
+}
+
+#[derive(Serialize, Default)]
+pub struct SetView {
+    pub columns: Vec<String>,
+    pub numeric: Vec<bool>,
+    pub rows: Vec<Vec<Option<String>>>,
+    pub affected: Option<u64>,
+    pub command: String,
+    /// The database has more rows than were fetched.
+    pub more: bool,
+}
+
+/// Characters of one cell sent to the phone.
+const CELL_CHARS: usize = 4000;
+/// Characters of all cells of one result.
+const RESULT_CHARS: usize = 4_000_000;
+
+impl QueryView {
+    pub fn new(outcome: crate::db::driver::Outcome) -> Self {
+        let mut budget = RESULT_CHARS;
+        let mut cut = false;
+        let sets = outcome
+            .sets
+            .into_iter()
+            .map(|set| {
+                let mut rows = Vec::with_capacity(set.rows.len());
+                let mut more = set.more;
+                for row in set.rows {
+                    let size: usize = row.iter().map(|cell| cell.as_ref().map_or(4, |text| text.len().min(CELL_CHARS * 4))).sum();
+                    if size > budget {
+                        more = true;
+                        cut = true;
+                        break;
+                    }
+                    budget -= size;
+                    rows.push(
+                        row.into_iter()
+                            .map(|cell| {
+                                cell.map(|text| {
+                                    if text.chars().count() > CELL_CHARS {
+                                        cut = true;
+                                        let mut short: String = text.chars().take(CELL_CHARS).collect();
+                                        short.push('…');
+                                        short
+                                    } else {
+                                        text
+                                    }
+                                })
+                            })
+                            .collect(),
+                    );
+                }
+                SetView {
+                    numeric: set.columns.iter().map(|c| c.numeric).collect(),
+                    columns: set.columns.into_iter().map(|c| c.name).collect(),
+                    rows,
+                    affected: set.affected,
+                    command: set.command,
+                    more,
+                }
+            })
+            .collect();
+        Self { sets, notices: outcome.notices, elapsed_ms: outcome.elapsed.as_millis() as u64, cut }
+    }
 }
 
 #[derive(Serialize)]
@@ -229,6 +393,19 @@ mod tests {
         assert!(matches!(answer, Command::Answer { id: 4, ref decision } if decision == "allow_reads"));
         let new: Command = serde_json::from_str(r#"{"type":"new_chat"}"#).unwrap();
         assert!(matches!(new, Command::NewChat { like: None }));
+        let run: Command =
+            serde_json::from_str(r#"{"type":"ssh_run","job":3,"host":9,"command":"ls -la"}"#).unwrap();
+        assert!(matches!(run, Command::SshRun { job: 3, host: 9, ref cwd, .. } if cwd.is_empty()));
+        let query: Command =
+            serde_json::from_str(r#"{"type":"db_run","job":4,"connection":2,"sql":"SELECT 1"}"#).unwrap();
+        assert!(matches!(query, Command::DbRun { job: 4, connection: 2, .. }));
+        let hosts: Command = serde_json::from_str(r#"{"type":"ssh_hosts"}"#).unwrap();
+        assert!(matches!(hosts, Command::SshHosts));
+        let cancel: Command = serde_json::from_str(r#"{"type":"cancel","job":4}"#).unwrap();
+        assert!(matches!(cancel, Command::Cancel { job: 4 }));
+        let approval: Command =
+            serde_json::from_str(r#"{"type":"approve_job","job":4,"allow":false}"#).unwrap();
+        assert!(matches!(approval, Command::ApproveJob { job: 4, allow: false }));
     }
 
     #[test]
@@ -240,6 +417,33 @@ mod tests {
         let summary = files(&changes);
         assert_eq!(summary[0].path, "src/main.rs");
         assert_eq!((summary[0].added, summary[0].removed), (2, 1));
+    }
+
+    #[test]
+    fn query_results_keep_nulls_and_trim_huge_cells() {
+        use crate::db::driver::{Column, Outcome, ResultSet};
+        let outcome = Outcome {
+            sets: vec![ResultSet {
+                columns: vec![
+                    Column { name: "id".into(), type_name: "int4".into(), numeric: true },
+                    Column { name: "note".into(), type_name: "text".into(), numeric: false },
+                ],
+                rows: vec![vec![Some("1".into()), None], vec![Some("2".into()), Some("x".repeat(CELL_CHARS + 5))]],
+                affected: None,
+                command: "SELECT 2".into(),
+                more: false,
+            }],
+            notices: vec![],
+            elapsed: std::time::Duration::from_millis(7),
+        };
+        let view = QueryView::new(outcome);
+        assert!(view.cut);
+        let json = serde_json::to_value(&view).unwrap();
+        assert_eq!(json["sets"][0]["columns"], serde_json::json!(["id", "note"]));
+        assert_eq!(json["sets"][0]["numeric"], serde_json::json!([true, false]));
+        assert_eq!(json["sets"][0]["rows"][0], serde_json::json!(["1", null]));
+        assert_eq!(json["sets"][0]["rows"][1][1].as_str().unwrap().chars().count(), CELL_CHARS + 1);
+        assert_eq!(json["elapsed_ms"], 7);
     }
 
     #[test]

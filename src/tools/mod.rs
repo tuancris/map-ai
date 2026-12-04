@@ -9,12 +9,14 @@
 //!                               └─ exec.rs: SSH command / SQL with secrets from the vault
 //! ```
 //!
-//! Every SSH command and every SQL statement waits for the user, except SQL
-//! that `sql_guard` proves read-only in a chat where the user turned on
-//! "tự chạy lệnh chỉ đọc". Those also run on a read-only connection. The
-//! agent only ever names a server; passwords never leave Map AI.
+//! A turn started on the desktop runs its SSH commands and SQL right away:
+//! the user is at the computer. A turn started from the phone asks for every
+//! SSH command and every SQL statement, except SQL that `sql_guard` proves
+//! read-only in a chat where the user turned on "tự chạy lệnh chỉ đọc".
+//! Read-only SQL always runs on a read-only connection. The agent only ever
+//! names a server; passwords never leave Map AI.
 
-mod exec;
+pub mod exec;
 pub mod proxy;
 pub mod sql_guard;
 pub mod ui;
@@ -167,6 +169,8 @@ struct State {
     waiting: Vec<Waiting>,
     next_id: u64,
     auto_reads: HashSet<u64>,
+    /// Chats whose current turn came from the phone: their commands ask.
+    phone_turns: HashSet<u64>,
     /// Bumped on every change the UI or the phone shows.
     revision: u64,
 }
@@ -251,6 +255,21 @@ impl Hub {
         self.changed();
     }
 
+    /// Called when a turn starts: commands of phone turns need approval.
+    pub fn set_phone_turn(&self, chat: u64, from_phone: bool) {
+        let mut state = self.state();
+        if from_phone {
+            state.phone_turns.insert(chat);
+        } else {
+            state.phone_turns.remove(&chat);
+        }
+    }
+
+    /// Runs the SSH commands and SQL the phone screens ask for.
+    pub fn runner(&self) -> &exec::Runner {
+        &self.runner
+    }
+
     pub fn auto_reads(&self, chat: u64) -> bool {
         self.state().auto_reads.contains(&chat)
     }
@@ -272,6 +291,7 @@ impl Hub {
             state.tokens.remove(&token);
         }
         state.auto_reads.remove(&chat);
+        state.phone_turns.remove(&chat);
         state.waiting.retain(|w| w.question.chat != chat);
         state.revision += 1;
         drop(state);
@@ -309,6 +329,7 @@ impl Hub {
             .get(token)
             .copied()
             .ok_or("Phiên công cụ đã hết hạn. Hãy gửi lại tin nhắn trong Map AI.")?;
+        let ask = self.state().phone_turns.contains(&chat);
         let args = &request["args"];
         let text = |name: &str| args[name].as_str().unwrap_or_default().trim().to_owned();
         match request["tool"].as_str().unwrap_or_default() {
@@ -321,12 +342,16 @@ impl Hub {
                 }
                 let host = self.runner.find_host(&text("host"))?;
                 let timeout = timeout_arg(args, 120, 600);
-                let decision = self.ask(chat, Kind::Ssh, host.describe(), command.clone(), false, stream)?;
-                if decision == Decision::Deny {
-                    self.runner.log(chat, "ssh", &host.describe(), &command, "từ chối");
-                    return Err(DENIED.into());
+                if ask {
+                    let decision = self.ask(chat, Kind::Ssh, host.describe(), command.clone(), false, stream)?;
+                    if decision == Decision::Deny {
+                        self.runner.log(chat, "ssh", &host.describe(), &command, "từ chối");
+                        return Err(DENIED.into());
+                    }
+                    self.runner.log(chat, "ssh", &host.describe(), &command, "cho phép");
+                } else {
+                    self.runner.log(chat, "ssh", &host.describe(), &command, DESKTOP);
                 }
-                self.runner.log(chat, "ssh", &host.describe(), &command, "cho phép");
                 self.runner.ssh_exec(&host, &command, timeout)
             }
             "db_query" => {
@@ -337,7 +362,9 @@ impl Hub {
                 let target = self.runner.find_connection(&text("connection"), &text("database"))?;
                 let read_only = sql_guard::read_only(&sql, target.family);
                 let auto = read_only && self.auto_reads(chat);
-                if auto {
+                if !ask {
+                    self.runner.log(chat, "db", &target.describe(), &sql, DESKTOP);
+                } else if auto {
                     self.runner.log(chat, "db", &target.describe(), &sql, "tự chạy (chỉ đọc)");
                 } else {
                     let decision = self.ask(chat, Kind::Db, target.describe(), sql.clone(), read_only, stream)?;
@@ -408,6 +435,9 @@ impl Hub {
         outcome
     }
 }
+
+/// Log decision for commands of turns started on the desktop.
+const DESKTOP: &str = "tự chạy (gửi từ máy tính)";
 
 const DENIED: &str = "Người dùng đã TỪ CHỐI lệnh này. Không chạy lại lệnh này hay cách khác để vượt qua; hãy hỏi người dùng muốn làm gì tiếp.";
 
@@ -545,6 +575,7 @@ mod tests {
 
         let hub = Hub::start(&root, &egui::Context::default()).unwrap();
         hub.set_auto_reads(7, true);
+        hub.set_phone_turn(7, true);
         let mut access = hub.access(7);
         // The test binary is not Map AI; the proxy is the app built next to it.
         access.command = Path::new(env!("CARGO_MANIFEST_DIR"))

@@ -5,6 +5,7 @@
 //! runtime starts with the first session.
 
 pub mod conn;
+pub mod history;
 pub mod hosts;
 pub mod prompt;
 pub mod sftp;
@@ -17,6 +18,7 @@ use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, Frame, Layout, Margin, Rect, RichText, Sense, Stroke,
     TextEdit,
 };
+use history::History;
 use hosts::{Auth, Host, Hosts};
 use std::{
     path::PathBuf,
@@ -77,6 +79,13 @@ struct Tab {
     last_prompt: Option<prompt::Prompt>,
     suggest: bool,
     focus: bool,
+    /// Where the command being typed starts (see `TermShared::input_anchor`).
+    typing: Option<(i64, usize)>,
+    /// Esc hid the command suggestions for this exact input.
+    hidden_for: Option<String>,
+    /// Suggestion list painted last frame, so a click on it still counts
+    /// after the terminal lost focus to the press.
+    suggestions_rect: Option<Rect>,
 }
 
 impl Tab {
@@ -136,6 +145,7 @@ enum Act {
 
 pub struct Workspace {
     hosts: Hosts,
+    history: Arc<History>,
     vault: Vault,
     tabs: Vec<Tab>,
     active: Option<u64>,
@@ -191,6 +201,7 @@ impl Workspace {
     pub fn new(root: &std::path::Path) -> Self {
         Self {
             hosts: Hosts::load(root),
+            history: History::open(root),
             vault: Vault::open(root),
             tabs: Vec::new(),
             active: None,
@@ -287,6 +298,8 @@ impl Workspace {
         tab.sftp = None;
         tab.last_prompt = None;
         tab.suggest = false;
+        tab.typing = None;
+        tab.hidden_for = None;
     }
 
     fn open(&mut self, host_id: u64, fresh: bool, files: bool, ctx: &egui::Context) {
@@ -320,6 +333,9 @@ impl Workspace {
             secret: None,
             last_prompt: None,
             suggest: false,
+            typing: None,
+            hidden_for: None,
+            suggestions_rect: None,
             focus: true,
         });
         self.active = Some(id);
@@ -1010,7 +1026,7 @@ impl Workspace {
                     });
                     return;
                 }
-                terminal(ui, ctx, tab, &host, &theme, dark, &mut self.vault, acts);
+                terminal(ui, ctx, tab, &host, &theme, dark, &mut self.vault, &self.history, acts);
             });
     }
 
@@ -1162,6 +1178,7 @@ impl Workspace {
                 self.notice = Some((Feedback::Error, error));
             }
             self.hosts.remove(id);
+            self.history.forget(id);
             self.save_hosts();
             self.remove = None;
         } else if cancel || modal.should_close() {
@@ -1847,6 +1864,7 @@ fn terminal(
     theme: &Theme,
     dark: bool,
     vault: &mut Vault,
+    history: &History,
     acts: &mut Vec<Act>,
 ) {
     let palette = design::colors(ctx);
@@ -1891,6 +1909,15 @@ fn terminal(
         if enter {
             acts.push(Act::Reconnect(tab.id));
         }
+    }
+
+    if matches!(tab.state, State::Ready) {
+        if focused {
+            let events = ui.input(|input| input.events.clone());
+            track_typing(tab, host.id, history, &events);
+        }
+    } else {
+        tab.typing = None;
     }
 
     let frame = tab.view.show(ui, id, theme, dark);
@@ -1989,6 +2016,8 @@ fn terminal(
             });
     }
 
+    command_suggestions(ui, ctx, tab, host.id, history, focused, &frame);
+
     // Disconnected banner over a terminal that keeps its history.
     if matches!(tab.state, State::Closed) {
         let area = frame.response.rect;
@@ -2014,6 +2043,179 @@ fn terminal(
                 });
             });
     }
+}
+
+/// Follows the command typed at the shell prompt: where it starts, and the
+/// whole line (as shown on screen) when Enter runs it. Passwords are never
+/// recorded: the shell does not echo them, so the screen shows nothing.
+fn track_typing(tab: &mut Tab, host: u64, history: &History, events: &[egui::Event]) {
+    let start = |tab: &mut Tab| {
+        if tab.typing.is_none() {
+            tab.typing = tab.view.shared.input_anchor();
+        }
+    };
+    for event in events {
+        match event {
+            egui::Event::Text(_) | egui::Event::Ime(egui::ImeEvent::Commit(_)) => start(tab),
+            // Pasted lines run on their own; only a one-line paste is typing.
+            egui::Event::Paste(text) if text.contains(['\n', '\r']) => tab.typing = None,
+            egui::Event::Paste(_) => start(tab),
+            egui::Event::Copy => {
+                // Ctrl+C with nothing selected interrupts (see TerminalView::keyboard).
+                if tab.view.shared.lock().selection.is_none() {
+                    tab.typing = None;
+                }
+            }
+            egui::Event::Key { key, pressed: true, modifiers, .. } => match key {
+                egui::Key::Enter if !modifiers.ctrl && !modifiers.alt && !modifiers.command => {
+                    if let Some(anchor) = tab.typing.take() {
+                        if let Some(command) = tab.view.shared.input_since(anchor, true) {
+                            history.record(host, &command);
+                        }
+                    }
+                    tab.hidden_for = None;
+                }
+                egui::Key::C | egui::Key::D | egui::Key::L if modifiers.ctrl => tab.typing = None,
+                // Shell history and completion also produce the command being typed.
+                egui::Key::ArrowUp | egui::Key::ArrowDown | egui::Key::Tab => start(tab),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+}
+
+/// Commands from the history matching what is typed, under the cursor.
+/// A click types the rest of the command; Enter then runs it as usual.
+fn command_suggestions(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    tab: &mut Tab,
+    host: u64,
+    history: &History,
+    focused: bool,
+    frame: &term::Frame,
+) {
+    let over_list = tab
+        .suggestions_rect
+        .take()
+        .is_some_and(|rect| ctx.input(|input| input.pointer.interact_pos().is_some_and(|pos| rect.contains(pos))));
+    if !matches!(tab.state, State::Ready) || tab.suggest || !(focused || over_list) {
+        return;
+    }
+    let Some(typed) = tab.typing.and_then(|anchor| tab.view.shared.input_since(anchor, false)) else {
+        return;
+    };
+    let at_end = tab.typing.and_then(|anchor| tab.view.shared.input_since(anchor, true))
+        .is_some_and(|whole| whole == typed.trim_end());
+    if !at_end || typed.trim().is_empty() || tab.hidden_for.as_deref() == Some(typed.as_str()) {
+        return;
+    }
+    if focused && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+        tab.hidden_for = Some(typed);
+        return;
+    }
+    let choices = history.suggest(host, &typed, 6);
+    if choices.is_empty() {
+        return;
+    }
+    let palette = design::colors(ctx);
+    let area = frame.response.rect;
+    let width = (area.width() - 16.0).clamp(160.0, 560.0);
+    let row = 26.0;
+    let height = choices.len() as f32 * row + 30.0;
+    let mut at = pos2(frame.cursor.left() - 8.0, frame.cursor.bottom() + 4.0);
+    at.x = at.x.clamp(area.left() + 8.0, (area.right() - width - 8.0).max(area.left() + 8.0));
+    if at.y + height > area.bottom() {
+        at.y = (frame.cursor.top() - height - 4.0).max(area.top() + 4.0);
+    }
+    let mut chosen = None;
+    let shown = egui::Area::new(egui::Id::new(("ssh-history", tab.id)))
+        .order(egui::Order::Foreground)
+        .fixed_pos(at)
+        .show(ctx, |ui| {
+            Frame::new()
+                .fill(palette.card)
+                .stroke(Stroke::new(1.0_f32, palette.border))
+                .corner_radius(10)
+                .shadow(design::shadow())
+                .inner_margin(Margin::symmetric(6, 6))
+                .show(ui, |ui| {
+                    ui.set_width(width - 12.0);
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    let font = egui::FontId::monospace(12.5);
+                    for choice in &choices {
+                        let (rect, response) = ui.allocate_exact_size(vec2(width - 12.0, row), Sense::click());
+                        let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if response.hovered() {
+                            ui.painter().rect_filled(rect, 6, palette.hover);
+                        }
+                        let galley = matched(ui, choice, &typed, font.clone(), rect.width() - 16.0, &palette);
+                        let top = rect.center().y - galley.size().y / 2.0;
+                        ui.painter().galley(pos2(rect.left() + 8.0, top), galley, palette.ink);
+                        if response.clicked() {
+                            chosen = Some(choice.clone());
+                        }
+                    }
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new("Lịch sử lệnh · bấm để điền, Enter để chạy · Esc để ẩn")
+                                .size(11.0)
+                                .color(palette.faint),
+                        );
+                    });
+                });
+        });
+    tab.suggestions_rect = Some(shown.response.rect);
+    if let Some(choice) = chosen {
+        tab.view.send(history::completion(&typed, &choice));
+        tab.focus = true;
+        ctx.request_repaint();
+    }
+}
+
+/// `choice` in monospace with the typed part in the accent color.
+fn matched(
+    ui: &egui::Ui,
+    choice: &str,
+    typed: &str,
+    font: egui::FontId,
+    width: f32,
+    palette: &design::Palette,
+) -> Arc<egui::Galley> {
+    let plain = egui::TextFormat::simple(font.clone(), palette.ink);
+    let strong = egui::TextFormat::simple(font, palette.accent);
+    let found = if choice.starts_with(typed) {
+        Some((0, typed.len()))
+    } else {
+        // Case-insensitive search over chars, mapped back to byte offsets.
+        let chars: Vec<(usize, char)> = choice.char_indices().collect();
+        let needle: Vec<char> = typed.chars().collect();
+        let fold = |c: char| c.to_lowercase().next().unwrap_or(c);
+        (0..chars.len().saturating_sub(needle.len()) + 1)
+            .find(|&start| {
+                !needle.is_empty()
+                    && start + needle.len() <= chars.len()
+                    && needle.iter().enumerate().all(|(i, &n)| fold(chars[start + i].1) == fold(n))
+            })
+            .map(|start| {
+                let end = chars.get(start + needle.len()).map_or(choice.len(), |(at, _)| *at);
+                (chars[start].0, end)
+            })
+    };
+    let mut job = egui::text::LayoutJob::default();
+    match found {
+        Some((from, to)) => {
+            job.append(&choice[..from], 0.0, plain.clone());
+            job.append(&choice[from..to], 0.0, strong);
+            job.append(&choice[to..], 0.0, plain);
+        }
+        None => job.append(choice, 0.0, plain),
+    }
+    job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(10.0));
+    ui.fonts(|fonts| fonts.layout_job(job))
 }
 
 fn fill_password(tab: &mut Tab, host: &Host, vault: &mut Vault) {

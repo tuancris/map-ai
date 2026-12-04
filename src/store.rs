@@ -30,6 +30,9 @@ pub struct PendingMessage {
     pub prompt: String,
     pub attachments: Vec<PathBuf>,
     pub images: Vec<PathBuf>,
+    /// Sent from the phone: the agent's SSH/SQL commands of this turn ask first.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub from_phone: bool,
 }
 
 impl State {

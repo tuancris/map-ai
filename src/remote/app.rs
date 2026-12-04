@@ -16,10 +16,29 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 const RECENT_TURNS: usize = 30;
 const MAX_IMAGES: usize = 6;
 const NOT_FOUND: &str = "Không tìm thấy cuộc trò chuyện này trên máy tính.";
+const NO_TOOLS: &str = "Công cụ SSH/CSDL trên máy tính chưa sẵn sàng. Hãy mở lại Map AI.";
+/// Commands the phone screens may run at once.
+const MAX_JOBS: usize = 6;
+const APPROVAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+const JOB_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+/// Earlier commands sent when the phone opens a server.
+const HISTORY_SENT: usize = 400;
 
 impl MapAi {
     /// Applies what the phones asked for. Called at the start of each frame.
     pub(crate) fn remote_commands(&mut self, ctx: &egui::Context) {
+        let hub = &self.remote.hub;
+        self.remote.pending_jobs.retain(|&(client, job), (created, _)| {
+            if !hub.contains(client) {
+                return false;
+            }
+            if created.elapsed() >= APPROVAL_TIMEOUT {
+                let message = "Hết thời gian xác nhận.";
+                hub.send(client, Outgoing::JobError { job, message }.to_json());
+                return false;
+            }
+            true
+        });
         while let Ok(inbound) = self.remote.inbound.try_recv() {
             match inbound {
                 Inbound::Joined(client) => {
@@ -37,8 +56,17 @@ impl MapAi {
                     self.remote.hub.send(client, Outgoing::Error { message: &message }.to_json());
                 }
                 Inbound::Command(client, command) => {
-                    if let Err(message) = self.remote_command(ctx, client, command) {
-                        self.remote.hub.send(client, Outgoing::Error { message: &message }.to_json());
+                    let job = match &command {
+                        Command::SshRun { job, .. } | Command::DbRun { job, .. } |
+                        Command::ApproveJob { job, .. } => Some(*job),
+                        _ => None,
+                    };
+                    if let Err(message) = self.remote_command(ctx, client, command, false) {
+                        let reply = match job {
+                            Some(job) => Outgoing::JobError { job, message: &message },
+                            None => Outgoing::Error { message: &message },
+                        };
+                        self.remote.hub.send(client, reply.to_json());
                     }
                 }
             }
@@ -105,7 +133,19 @@ impl MapAi {
         }
     }
 
-    fn remote_command(&mut self, ctx: &egui::Context, client: ClientId, command: Command) -> Result<(), String> {
+    fn remote_command(
+        &mut self,
+        ctx: &egui::Context,
+        client: ClientId,
+        command: Command,
+        approved: bool,
+    ) -> Result<(), String> {
+        if !self.remote.hub.contains(client) {
+            return Ok(());
+        }
+        if !approved && matches!(command, Command::SshRun { .. } | Command::DbRun { .. }) {
+            return self.stage_phone_job(client, command);
+        }
         match command {
             Command::Open { chat, turns } => {
                 let view = self.chat_view(chat, turns.unwrap_or(RECENT_TURNS).max(1)).ok_or(NOT_FOUND)?;
@@ -135,6 +175,114 @@ impl MapAi {
                 let decision = crate::tools::Decision::parse(&decision).ok_or("Lựa chọn không hợp lệ.")?;
                 let tools = self.tools.as_ref().ok_or("Công cụ SSH/CSDL cho agent chưa sẵn sàng.")?;
                 tools.answer(id, decision);
+            }
+            Command::SshHosts => {
+                let tools = self.tools.as_ref().ok_or(NO_TOOLS)?;
+                let hosts = tools
+                    .runner()
+                    .hosts()
+                    .into_iter()
+                    .map(|host| protocol::HostView {
+                        id: host.id,
+                        title: host.title().to_owned(),
+                        target: host.target(),
+                        group: host.group.trim().to_owned(),
+                    })
+                    .collect();
+                self.remote.hub.send(client, Outgoing::SshHosts { hosts }.to_json());
+            }
+            Command::SshHistory { host } => {
+                let commands = crate::ssh::history::History::open(&self.root).recent(host, HISTORY_SENT);
+                self.remote.hub.send(client, Outgoing::SshHistory { host, commands }.to_json());
+            }
+            Command::SshRun { job, host, command, cwd } => {
+                let command = command.trim().to_owned();
+                if command.is_empty() {
+                    return Ok(());
+                }
+                let tools = std::sync::Arc::clone(self.tools.as_ref().ok_or(NO_TOOLS)?);
+                let cancel = self.remote.start_job(client, job)?;
+                crate::ssh::history::History::open(&self.root).record(host, &command);
+                let (hub, jobs) = (std::sync::Arc::clone(&self.remote.hub), std::sync::Arc::clone(&self.remote.jobs));
+                std::thread::spawn(move || {
+                    let reply = match tools.runner().phone_shell(host, &command, &cwd, JOB_TIMEOUT, &cancel) {
+                        Ok(done) => Outgoing::SshResult {
+                            job,
+                            host,
+                            output: done.output,
+                            status: done.status,
+                            cwd: done.cwd,
+                            cut: done.cut,
+                            stopped: done.stopped,
+                            error: None,
+                        },
+                        Err(error) => Outgoing::SshResult {
+                            job,
+                            host,
+                            output: String::new(),
+                            status: None,
+                            cwd: None,
+                            cut: false,
+                            stopped: None,
+                            error: Some(error),
+                        },
+                    };
+                    jobs.lock().unwrap_or_else(|p| p.into_inner()).remove(&(client, job));
+                    hub.send(client, reply.to_json());
+                });
+            }
+            Command::DbConnections => {
+                let tools = self.tools.as_ref().ok_or(NO_TOOLS)?;
+                let connections = tools
+                    .runner()
+                    .connections()
+                    .into_iter()
+                    .map(|c| protocol::ConnectionView {
+                        id: c.id,
+                        title: c.title(),
+                        subtitle: c.subtitle(),
+                        engine: c.engine.label(),
+                        database: if c.family() == crate::db::driver::Family::Sqlite {
+                            String::new()
+                        } else {
+                            c.initial_database()
+                        },
+                        read_only: c.read_only,
+                    })
+                    .collect();
+                self.remote.hub.send(client, Outgoing::DbConnections { connections }.to_json());
+            }
+            Command::DbRun { job, connection, database, sql } => {
+                if sql.trim().is_empty() {
+                    return Ok(());
+                }
+                let tools = std::sync::Arc::clone(self.tools.as_ref().ok_or(NO_TOOLS)?);
+                let cancel = self.remote.start_job(client, job)?;
+                let (hub, jobs) = (std::sync::Arc::clone(&self.remote.hub), std::sync::Arc::clone(&self.remote.jobs));
+                std::thread::spawn(move || {
+                    let reply = match tools.runner().phone_query(connection, &database, &sql, JOB_TIMEOUT, &cancel) {
+                        Ok(outcome) => Outgoing::DbResult { job, result: Some(protocol::QueryView::new(outcome)), error: None },
+                        Err(error) => Outgoing::DbResult { job, result: None, error: Some(error) },
+                    };
+                    jobs.lock().unwrap_or_else(|p| p.into_inner()).remove(&(client, job));
+                    hub.send(client, reply.to_json());
+                });
+            }
+            Command::ApproveJob { job, allow } => {
+                let (created, command) = self.remote.pending_jobs.remove(&(client, job))
+                    .ok_or("Lệnh này không còn chờ xác nhận.")?;
+                if !allow {
+                    return Err("Bạn đã từ chối lệnh.".into());
+                }
+                if created.elapsed() >= APPROVAL_TIMEOUT {
+                    return Err("Hết thời gian xác nhận.".into());
+                }
+                self.remote_command(ctx, client, command, true)?;
+            }
+            Command::Cancel { job } => {
+                if let Some(running) = self.remote.jobs.lock().unwrap_or_else(|p| p.into_inner()).get(&(client, job)) {
+                    running.cancel();
+                }
             }
             Command::Stop { chat } => {
                 if let Some(run) = self.runners.get(&chat) {
@@ -173,6 +321,42 @@ impl MapAi {
         Ok(())
     }
 
+    fn stage_phone_job(&mut self, client: ClientId, command: Command) -> Result<(), String> {
+        let runner = self.tools.as_ref().ok_or(NO_TOOLS)?.runner();
+        let (job, kind, target, statement) = match &command {
+            Command::SshRun { job, host, command, cwd } => {
+                let host = runner.hosts().into_iter().find(|saved| saved.id == *host)
+                    .ok_or("Không tìm thấy máy chủ.")?;
+                let target = format!("{} · {}", host.title(), host.target());
+                let target = if cwd.is_empty() { target } else { format!("{target} · {cwd}") };
+                (*job, "ssh", target, command.as_str())
+            }
+            Command::DbRun { job, connection, database, sql } => {
+                let connection = runner.connections().into_iter().find(|saved| saved.id == *connection)
+                    .ok_or("Không tìm thấy kết nối CSDL.")?;
+                let database = if database.trim().is_empty() { connection.initial_database() } else { database.trim().to_owned() };
+                (*job, "db", format!("{} · {database}", connection.title()), sql.as_str())
+            }
+            _ => unreachable!(),
+        };
+        if statement.len() > 64 * 1024 {
+            return Err("Câu lệnh vượt giới hạn 64 KB.".into());
+        }
+        if statement.trim().is_empty() {
+            return Err("Hãy nhập câu lệnh.".into());
+        }
+        if self.remote.pending_jobs.len() >= MAX_JOBS
+            || self.remote.pending_jobs.contains_key(&(client, job))
+            || self.remote.jobs.lock().unwrap_or_else(|p| p.into_inner()).contains_key(&(client, job))
+        {
+            return Err("Có lệnh đang chờ. Hãy đợi rồi thử lại.".into());
+        }
+        let reply = Outgoing::JobQuestion { job, kind, target, command: statement }.to_json();
+        self.remote.pending_jobs.insert((client, job), (std::time::Instant::now(), command));
+        self.remote.hub.send(client, reply);
+        Ok(())
+    }
+
     fn remote_send(&mut self, ctx: &egui::Context, chat: u64, text: &str, images: &[String]) -> Result<(), String> {
         if self.find_chat(chat).is_none() {
             return Err(NOT_FOUND.into());
@@ -206,7 +390,7 @@ impl MapAi {
         self.enqueue(
             ctx,
             chat,
-            store::PendingMessage { prompt: prompt.to_owned(), attachments: Vec::new(), images },
+            store::PendingMessage { prompt: prompt.to_owned(), attachments: Vec::new(), images, from_phone: true },
         );
         if self.blocked_queue.contains(&chat) {
             // The desktop opened its account panel or set a notice; tell the phone why.
@@ -310,6 +494,20 @@ fn phone_copy(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
 }
 
 impl Remote {
+    /// Registers a phone command so `cancel` can stop it.
+    fn start_job(&self, client: ClientId, job: u64) -> Result<tokio_util::sync::CancellationToken, String> {
+        let mut jobs = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
+        if jobs.contains_key(&(client, job)) {
+            return Err("Lệnh này đang chạy.".into());
+        }
+        if jobs.len() >= MAX_JOBS {
+            return Err(format!("Đang chạy {MAX_JOBS} lệnh từ điện thoại. Đợi bớt rồi thử lại."));
+        }
+        let token = tokio_util::sync::CancellationToken::new();
+        jobs.insert((client, job), token.clone());
+        Ok(token)
+    }
+
     /// Streams one agent event of turn `turn` to the phones watching `chat`.
     pub(crate) fn forward(&self, chat: u64, turn: usize, event: &Event) {
         let message = match event {

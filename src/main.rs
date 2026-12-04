@@ -868,6 +868,7 @@ impl MapAi {
                 .into_iter()
                 .map(|image| image.path)
                 .collect(),
+            from_phone: false,
         };
         self.drafts.remove(&id);
         self.enqueue(ctx, id, message);
@@ -1006,6 +1007,9 @@ impl MapAi {
         };
         let queue = self.state.pending.get_mut(&id).expect("pending chat");
         let message = queue.pop_front().expect("pending message");
+        if let Some(hub) = &self.tools {
+            hub.set_phone_turn(id, message.from_phone);
+        }
         if queue.is_empty() {
             self.state.pending.remove(&id);
         }

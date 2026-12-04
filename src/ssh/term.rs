@@ -137,6 +137,91 @@ impl TermShared {
         self.link.lock().unwrap().clipboard.take()
     }
 
+    /// Where typing at a shell prompt starts: the cursor, as an absolute
+    /// line (stable while output scrolls) and column. `None` in full-screen
+    /// programs (vim, top) and when the cursor is not after a prompt.
+    pub fn input_anchor(&self) -> Option<(i64, usize)> {
+        if self.grid.lock().mode().contains(TermMode::ALT_SCREEN) {
+            return None;
+        }
+        let prompt = self.prompt_at_cursor()?;
+        if !prompt.text.ends_with(['$', '#', '%', '>', '❯', '➜']) {
+            return None;
+        }
+        let term = self.grid.lock();
+        let grid = term.grid();
+        let cursor = grid.cursor.point;
+        Some((cursor.line.0 as i64 + grid.history_size() as i64, cursor.column.0))
+    }
+
+    /// What was typed since `anchor`, as shown on screen: up to the cursor,
+    /// or (`whole`) up to the end of the input when the cursor moved left.
+    /// `None` when the text left the prompt row (a hard line break, the
+    /// screen was cleared or a full-screen program started).
+    pub fn input_since(&self, anchor: (i64, usize), whole: bool) -> Option<String> {
+        let term = self.grid.lock();
+        if term.mode().contains(TermMode::ALT_SCREEN) {
+            return None;
+        }
+        let grid = term.grid();
+        let history = grid.history_size() as i64;
+        let columns = grid.columns();
+        let cursor = grid.cursor.point;
+        let (start_line, start_col) = anchor;
+        let cursor_line = cursor.line.0 as i64 + history;
+        let start = Line((start_line - history) as i32);
+        if start < grid.topmost_line() || start > grid.bottommost_line() || start_col >= columns {
+            return None;
+        }
+        if cursor_line < start_line || (cursor_line == start_line && cursor.column.0 < start_col) {
+            return None;
+        }
+        // Rows after the first must continue it (soft wrap), at most a few.
+        let mut last = start;
+        let mut rows = 1;
+        loop {
+            let continues = grid[last][Column(columns - 1)].flags.contains(Flags::WRAPLINE);
+            let reached_cursor = last.0 as i64 + history >= cursor_line;
+            if reached_cursor && (!whole || !continues) {
+                break;
+            }
+            if !continues || last >= grid.bottommost_line() || rows >= 8 {
+                if reached_cursor {
+                    break;
+                }
+                return None;
+            }
+            last = last + 1;
+            rows += 1;
+        }
+        let mut text = String::new();
+        let mut line = start;
+        loop {
+            let row = &grid[line];
+            let from = if line == start { start_col } else { 0 };
+            let to = if !whole && line.0 as i64 + history == cursor_line { cursor.column.0.min(columns) } else { columns };
+            for col in from..to {
+                let cell = &row[Column(col)];
+                if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+                    continue;
+                }
+                text.push(if cell.c == '\0' { ' ' } else { cell.c });
+                if let Some(marks) = cell.zerowidth() {
+                    text.extend(marks);
+                }
+            }
+            if line == last {
+                break;
+            }
+            line = line + 1;
+        }
+        if whole {
+            Some(text.trim_end().to_owned())
+        } else {
+            Some(text)
+        }
+    }
+
     /// Text in front of the cursor (up to four soft-wrapped rows), when the
     /// rest of the cursor row is blank: the shape of a prompt waiting for input.
     pub fn prompt_at_cursor(&self) -> Option<Prompt> {
