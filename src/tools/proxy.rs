@@ -25,13 +25,15 @@ fn tools() -> Value {
         },
         {
             "name": "ssh_exec",
-            "description": "Chạy một lệnh shell trên máy chủ SSH đã lưu (không có TTY, không nhập được mật khẩu như sudo). \
-Với tin nhắn từ điện thoại, người dùng phải cho phép từng lệnh. Trả về mã thoát, stdout và stderr.",
+            "description": "Chạy lệnh trên máy chủ SSH đã lưu. Map AI mặc định chạy toàn bộ lệnh bằng sudo (hoặc chạy trực tiếp nếu phiên SSH đã là root). \
+Hãy gọi công cụ để thực hiện thao tác được yêu cầu và dựa vào mã thoát, stdout và stderr để báo kết quả. Nếu thất bại, nêu lỗi cụ thể từ máy chủ. \
+Với máy chỉ cho sudo một lệnh cụ thể, dùng sudo=false và gửi lệnh sudo -n cho đúng chương trình được phép. Với tin nhắn từ điện thoại, người dùng phải cho phép từng lệnh.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "host": {"type": "string", "description": "Tên máy chủ như trong ssh_list_hosts"},
-                    "command": {"type": "string", "description": "Lệnh shell chạy trên máy chủ"},
+                    "command": {"type": "string", "description": "Lệnh shell chạy trên máy chủ. Với sudo mặc định, gửi lệnh gốc, bỏ tiền tố sudo."},
+                    "sudo": {"type": "boolean", "default": true, "description": "Mặc định true để Map AI nâng quyền cho cả lệnh. Dùng false để chạy theo tài khoản SSH hoặc gọi một lệnh sudo cụ thể theo sudoers."},
                     "timeout_sec": {"type": "integer", "description": "Giới hạn thời gian chạy (5–600 giây, mặc định 120)"}
                 },
                 "required": ["host", "command"],

@@ -14,6 +14,7 @@ pub struct Window {
     pub left: Option<f64>,
     pub reset: Option<u64>,
     pub disabled: bool,
+    pub account_session: bool,
 }
 
 impl Report {
@@ -67,6 +68,7 @@ fn add_codex_bucket(report: &mut Report, id: &str, bucket: &Value) {
             disabled: false,
             left: used_to_left(row["usedPercent"].as_f64()),
             reset: row["resetsAt"].as_u64().filter(|&timestamp| timestamp != 0),
+            account_session: base && row["windowDurationMins"] == 300,
         });
     }
     let credits = &bucket["credits"];
@@ -114,6 +116,7 @@ pub fn claude(output: &[u8]) -> Report {
                     disabled: false,
                     left: used_to_left(row["percent"].as_f64()),
                     reset: row["resets_at"].as_str().and_then(parse_timestamp),
+                    account_session: kind == "session" && scope.is_none(),
                 })
             })
             .collect();
@@ -156,6 +159,7 @@ pub fn antigravity(output: &[u8]) -> Report {
                 label: label.into(),
                 left,
                 disabled,
+                account_session: false,
                 reset: fields
                     .next()
                     .and_then(|value| parse_timestamp(value.trim())),
@@ -172,6 +176,60 @@ pub fn antigravity(output: &[u8]) -> Report {
 fn used_to_left(used: Option<f64>) -> Option<f64> {
     used.filter(|percent| percent.is_finite())
         .map(|percent| 100.0 - percent.clamp(0.0, 100.0))
+}
+
+pub fn cli_tokens(provider: Provider, event: &Value, fresh: bool) -> Option<u64> {
+    let usage = &event["usage"];
+    let number = |key: &str| usage[key].as_u64().unwrap_or_default();
+    match provider {
+        Provider::Claude if event["type"] == "result" => {
+            // A resumed Claude session can restore historical modelUsage totals.
+            if let Some(models) = event["modelUsage"].as_object().filter(|models| fresh && !models.is_empty()) {
+                let total = models.values().flat_map(|model| {
+                    ["inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens"]
+                        .map(|field| model[field].as_u64().unwrap_or_default())
+                }).fold(0_u64, u64::saturating_add);
+                if total > 0 {
+                    return Some(total);
+                }
+            }
+            usage.is_object().then(|| {
+                number("input_tokens")
+                    .saturating_add(number("output_tokens"))
+                    .saturating_add(number("cache_read_input_tokens"))
+                    .saturating_add(number("cache_creation_input_tokens"))
+            })
+        }
+        Provider::Codex if fresh && event["type"] == "turn.completed" && usage.is_object() => {
+            Some(number("input_tokens").saturating_add(number("output_tokens")))
+        }
+        _ => None,
+    }
+}
+
+pub struct CodexTokens {
+    previous: Option<u64>,
+    resumed: bool,
+}
+
+impl CodexTokens {
+    pub fn new(resumed: bool) -> Self {
+        Self { previous: None, resumed }
+    }
+
+    pub fn observe(&mut self, usage: &Value) -> Option<u64> {
+        let count = |value: &Value| -> Option<u64> {
+            Some(value["inputTokens"].as_u64()?.saturating_add(value["outputTokens"].as_u64()?))
+        };
+        let total = count(&usage["total"])?;
+        let delta = match self.previous {
+            Some(previous) => total.checked_sub(previous)?,
+            None if self.resumed => count(&usage["last"])?.min(total),
+            None => total,
+        };
+        self.previous = Some(total);
+        (delta > 0).then_some(delta)
+    }
 }
 
 // Providers return RFC 3339 timestamps with either Z or an explicit offset.
@@ -263,6 +321,7 @@ pub struct Panel {
     pending: Option<mpsc::Receiver<Result<Report, String>>>,
     error: Option<String>,
     updated: Option<Instant>,
+    pub observation: Option<crate::usage_devices::Quota>,
     /// Last report per account, shown instantly while a fresh one loads.
     cache: std::collections::HashMap<(Provider, String), (Report, Instant)>,
 }
@@ -362,6 +421,7 @@ impl Panel {
                 self.updated = Some(Instant::now());
                 match result {
                     Ok(report) => {
+                        self.observation = crate::usage_devices::Quota::from_report(&report);
                         if let Some(key) = &self.key {
                             let copy = report.clone();
                             self.cache.insert(key.clone(), (copy, Instant::now()));
@@ -586,10 +646,35 @@ fn usage_row(ui: &mut egui::Ui, window: &Window, now: u64, width: f32) {
 #[cfg(test)]
 mod timestamp_tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn parses_rfc3339_without_libc() {
         assert_eq!(parse_timestamp("2026-11-29T07:56:57Z"), Some(1795939017));
         assert_eq!(parse_timestamp("2024-02-29T23:00:00+07:00"), Some(1709222400));
+    }
+
+    #[test]
+    fn reads_agent_tokens_without_counting_cached_codex_input_twice() {
+        let mut event = json!({"type": "result", "usage": {
+            "input_tokens": 8, "output_tokens": 2, "cache_read_input_tokens": 30,
+            "cache_creation_input_tokens": 10
+        }});
+        assert_eq!(cli_tokens(Provider::Claude, &event, true), Some(50));
+        event["modelUsage"] = json!({
+            "main": {"inputTokens": 10, "outputTokens": 5, "cacheReadInputTokens": 30, "cacheCreationInputTokens": 10},
+            "child": {"inputTokens": 5, "outputTokens": 2, "thinkingTokens": 2}
+        });
+        assert_eq!(cli_tokens(Provider::Claude, &event, true), Some(62));
+        assert_eq!(cli_tokens(Provider::Claude, &event, false), Some(50));
+        assert_eq!(cli_tokens(Provider::Claude, &json!({"type": "assistant", "usage": {}}), true), None);
+
+        let mut codex = CodexTokens::new(false);
+        let first = json!({"total": {"inputTokens": 20, "cachedInputTokens": 15, "outputTokens": 5}});
+        let next = json!({"total": {"inputTokens": 30, "cachedInputTokens": 18, "outputTokens": 10}});
+        assert_eq!(codex.observe(&first), Some(25));
+        assert_eq!(codex.observe(&first), None);
+        assert_eq!(codex.observe(&next), Some(15));
+        assert_eq!(codex.observe(&first), None);
     }
 }

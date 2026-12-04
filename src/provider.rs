@@ -423,6 +423,7 @@ pub enum Update {
     Tool(String),
     Session(String),
     Error(String),
+    Tokens(u64),
 }
 
 fn field<'a>(value: &'a Value, key: &str) -> &'a str {

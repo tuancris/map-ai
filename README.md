@@ -51,6 +51,10 @@ Check [GitHub Releases](https://github.com/tuancris/map-ai/releases) for availab
 
 Use **Thêm và đăng nhập** to add separate accounts and switch between them from the chat header. Model and reasoning options are stored per profile where supported. Open **Hạn mức** to view available usage and reset times for Codex, Claude, and Antigravity, or to open Cursor's usage page.
 
+In **Tài khoản**, open **Phân tích** next to a signed-in Claude or Codex account to see its current five-hour limit and the last recorded window. The device table shows tokens reported by agents run from Map AI and each device's share of those recorded tokens. The provider's account-wide percentage can include usage from other apps, and its subscription budget has no fixed conversion to raw tokens.
+
+For a combined view, select the same private shared or synced folder on each desktop under **Thư mục đồng bộ**. Map AI shares device names, local IPs, usage counters, and quota snapshots for tracked accounts. Keep the folder accessible only to the people who should see those statistics. History begins when Map AI starts recording usage.
+
 Switch providers within the same conversation to continue the work. When context needs to move between sessions, Map AI sends up to 96 KiB of history and prioritizes the original request and recent turns. Chats can be renamed, pinned, or deleted from their context menu. Provider-side retention follows each CLI's behavior. Map AI uses temporary Codex sessions and runs Claude Code with `--no-session-persistence`.
 
 ## Database workspace

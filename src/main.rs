@@ -18,6 +18,7 @@ mod store;
 mod tools;
 mod updates;
 mod usage;
+mod usage_devices;
 
 use design::{Appearance, CONTROL};
 use eframe::egui::{self, Align, Color32, Frame, Layout, Margin, RichText, Stroke, TextEdit};
@@ -187,6 +188,7 @@ struct MapAi {
     picking: Option<(u64, run::Picker, FolderResult)>,
     updater: updates::Updater,
     usage: usage::Panel,
+    usage_devices: usage_devices::Panel,
     prewarmed: Option<(u64, Provider, Option<String>, ModelChoice)>,
     /// Measured (width, height) of rendered turns, to skip laying out off-screen ones.
     turn_heights: HashMap<(u64, usize), (f32, f32)>,
@@ -257,6 +259,7 @@ impl MapAi {
             picking: None,
             updater: updates::Updater::default(),
             usage: usage::Panel::default(),
+            usage_devices: usage_devices::Panel::default(),
             prewarmed: None,
             turn_heights: HashMap::new(),
             remote,
@@ -715,6 +718,13 @@ impl MapAi {
                     }
                     Event::Update(Update::Error(message)) => {
                         turn.status = Some(message.chars().take(500).collect());
+                    }
+                    Event::Update(Update::Tokens(tokens)) => {
+                        if let Some((_, _, email)) = self.state.account_emails.iter().find(
+                            |(provider, profile, _)| *provider == chat.provider && profile == &chat.profile,
+                        ) {
+                            self.usage_devices.tokens(&self.root, ctx, chat.provider, email, tokens);
+                        }
                     }
                     Event::Files(files) => turn.changes = files,
                     Event::Done(result) => {
@@ -2054,6 +2064,12 @@ impl MapAi {
         let account_name = self.account_name(provider, &profile);
         self.usage
             .show(ui, &self.root, provider, &profile, &account_name, available);
+        if let (Some(quota), Some(email)) = (
+            self.usage.observation.take(),
+            self.state.account_email(provider, &profile),
+        ) {
+            self.usage_devices.quota(&self.root, ui.ctx(), provider, email, quota);
+        }
         if manage_accounts {
             self.account_provider = provider;
             self.account_panel = true;
@@ -3308,6 +3324,7 @@ impl MapAi {
                 }
 
                 let mut open_antigravity = false;
+                let mut analyze = None;
                 let profiles = std::iter::once("").chain(
                     self.state
                         .profiles
@@ -3362,6 +3379,17 @@ impl MapAi {
                                         ui.with_layout(
                                             Layout::right_to_left(Align::Center),
                                             |ui| {
+                                                if usage_devices::supported(p) && connected {
+                                                    let email = self.state.account_email(p, profile);
+                                                    if ui.add_enabled(email.is_some(), design::quiet("Phân tích"))
+                                                        .on_disabled_hover_text("Tài khoản chưa trả về email để gắn thống kê.")
+                                                        .clicked()
+                                                    {
+                                                        if let Some(email) = email {
+                                                            analyze = Some((profile.to_owned(), email.to_owned()));
+                                                        }
+                                                    }
+                                                }
                                                 if p == Provider::Antigravity {
                                                     if connected && !profile.is_empty() {
                                                         // agy has no sign-out; remove via right-click.
@@ -3431,6 +3459,9 @@ impl MapAi {
                             ui.add_space(2.0);
                         }
                     });
+                if let Some((profile, email)) = analyze {
+                    self.usage_devices.open(p, &profile, &email);
+                }
                 if let Some(profile) = remove_profile {
                     self.confirm_account_removal = Some((p, profile));
                 }
@@ -3652,6 +3683,7 @@ impl eframe::App for MapAi {
             || self.account_panel
             || self.settings_section.is_some()
             || self.usage.is_open()
+            || self.usage_devices.is_open()
             || self.rename.is_some()
             || self.confirm_delete.is_some()
             || self.confirm_revert.is_some()
@@ -3734,6 +3766,7 @@ impl eframe::App for MapAi {
             && !self.account_panel
             && self.image_preview.is_none()
             && !self.usage.is_open()
+            && !self.usage_devices.is_open()
             && self.confirm_delete.is_none()
             && self.rename.is_none();
         self.updater.poll(
@@ -3766,6 +3799,7 @@ impl eframe::App for MapAi {
                 }
             });
         self.accounts(ctx);
+        self.usage_devices.show(&self.root, ctx);
         self.settings(ctx, busy);
         self.rename_dialog(ctx);
         self.updater.show(&self.root, ctx, &self.icon, busy);

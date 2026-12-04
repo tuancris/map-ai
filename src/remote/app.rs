@@ -518,7 +518,7 @@ impl Remote {
             Event::Files(files) => Outgoing::Files { chat, turn, files: protocol::files(files) },
             // Session ids stay on the desktop; Done is covered by the
             // fingerprint, which sends the finished turn as a whole.
-            Event::Update(Update::Session(_)) | Event::Done(_) => return,
+            Event::Update(Update::Session(_) | Update::Tokens(_)) | Event::Done(_) => return,
         };
         self.hub.to_viewers(chat, || message.to_json());
     }

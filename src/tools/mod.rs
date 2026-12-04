@@ -342,17 +342,20 @@ impl Hub {
                 }
                 let host = self.runner.find_host(&text("host"))?;
                 let timeout = timeout_arg(args, 120, 600);
+                let sudo = args["sudo"].as_bool().unwrap_or(true);
+                let mode = if sudo { "ssh (sudo)" } else { "ssh" };
                 if ask {
-                    let decision = self.ask(chat, Kind::Ssh, host.describe(), command.clone(), false, stream)?;
+                    let preview = if sudo { format!("[sudo]\n{command}") } else { command.clone() };
+                    let decision = self.ask(chat, Kind::Ssh, host.describe(), preview, false, stream)?;
                     if decision == Decision::Deny {
-                        self.runner.log(chat, "ssh", &host.describe(), &command, "từ chối");
+                        self.runner.log(chat, mode, &host.describe(), &command, "từ chối");
                         return Err(DENIED.into());
                     }
-                    self.runner.log(chat, "ssh", &host.describe(), &command, "cho phép");
+                    self.runner.log(chat, mode, &host.describe(), &command, "cho phép");
                 } else {
-                    self.runner.log(chat, "ssh", &host.describe(), &command, DESKTOP);
+                    self.runner.log(chat, mode, &host.describe(), &command, DESKTOP);
                 }
-                self.runner.ssh_exec(&host, &command, timeout)
+                self.runner.ssh_exec(&host, &command, sudo, timeout)
             }
             "db_query" => {
                 let sql = text("sql");

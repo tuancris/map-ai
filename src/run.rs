@@ -230,6 +230,7 @@ fn execute(req: Request, stop: &AtomicBool, mut emit: impl FnMut(Update)) -> Res
     let mut exited = None;
     let mut pipes_closed = false;
     let mut result_at: Option<Instant> = None;
+    let mut usage_reported = false;
     loop {
         if stop.load(Ordering::Acquire) {
             terminate(&mut child);
@@ -265,6 +266,12 @@ fn execute(req: Request, stop: &AtomicBool, mut emit: impl FnMut(Update)) -> Res
                 }
                 Ok(Pipe::Line(line, false)) => {
                     if let Ok(value) = serde_json::from_slice(&line) {
+                        if !usage_reported {
+                            if let Some(tokens) = crate::usage::cli_tokens(provider, &value, req.session.is_none()) {
+                                usage_reported = true;
+                                emit(Update::Tokens(tokens));
+                            }
+                        }
                         for update in provider::parse(provider, &value, had_text) {
                             match &update {
                                 Update::Delta(text) => {
@@ -1358,6 +1365,7 @@ impl<'a> CodexServer<'a> {
         self.send(json!({"id":3,"method":"turn/start","params":turn_params}))?;
 
         let mut text_items = HashSet::new();
+        let mut token_counter = crate::usage::CodexTokens::new(req.session.is_some());
         let mut turn_id = None;
         let turn_start_deadline = Instant::now() + Duration::from_secs(30);
         loop {
@@ -1378,6 +1386,11 @@ impl<'a> CodexServer<'a> {
             }
             let item = &event["item"];
             match message["method"].as_str().unwrap_or_default() {
+                "thread/tokenUsage/updated" if event["turnId"].is_string() => {
+                    if let Some(tokens) = token_counter.observe(&event["tokenUsage"]) {
+                        emit(Update::Tokens(tokens));
+                    }
+                }
                 "item/agentMessage/delta" => {
                     if let (Some(id), Some(text)) =
                         (event["itemId"].as_str(), event["delta"].as_str())

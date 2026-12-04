@@ -231,8 +231,22 @@ impl Runner {
         })
     }
 
-    pub fn ssh_exec(&self, host: &HostRef, command: &str, timeout: Duration) -> Result<String, String> {
+    pub fn ssh_exec(&self, host: &HostRef, command: &str, sudo: bool, timeout: Duration) -> Result<String, String> {
         let target = self.ssh_target(host.host.id)?;
+        let password = &target.secret.password;
+        let use_password = sudo && target.user != "root" && !password.is_empty() && !password.contains(['\r', '\n']);
+        let prompt = if use_password {
+            let mut nonce = [0; 16];
+            getrandom::getrandom(&mut nonce).map_err(|error| error.to_string())?;
+            Some(format!("[Map AI sudo {:032x}]", u128::from_ne_bytes(nonce)))
+        } else {
+            None
+        };
+        let command = if sudo {
+            sudo_command(command, prompt.as_deref())
+        } else {
+            command.to_owned()
+        };
         let events = disconnected_events();
         let ctx = self.ctx.clone();
         conn::runtime().block_on(async move {
@@ -242,12 +256,42 @@ impl Runner {
             let run = async {
                 let mut channel = session.channel_open_session().await.map_err(|e| conn::describe(&e))?;
                 channel.exec(true, command).await.map_err(|e| conn::describe(&e))?;
+                if prompt.is_none() {
+                    channel.eof().await.map_err(|e| conn::describe(&e))?;
+                }
+                let mut pending_prompt = prompt.as_deref().map(str::as_bytes);
+                let mut waiting_for_ready = prompt.is_some();
                 let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
                 let mut status = None;
                 while let Some(message) = channel.wait().await {
                     match message {
-                        ChannelMsg::Data { data } => keep(&mut stdout, &data),
-                        ChannelMsg::ExtendedData { data, .. } => keep(&mut stderr, &data),
+                        ChannelMsg::Data { data } => {
+                            if let Some(ready) = data.iter().position(|&byte| waiting_for_ready && byte == 0) {
+                                waiting_for_ready = false;
+                                if pending_prompt.take().is_some() {
+                                    channel.eof().await.map_err(|e| conn::describe(&e))?;
+                                }
+                                keep(&mut stdout, &data[..ready]);
+                                keep(&mut stdout, &data[ready + 1..]);
+                            } else {
+                                keep(&mut stdout, &data);
+                            }
+                        }
+                        ChannelMsg::ExtendedData { data, .. } => {
+                            let start = stderr.len();
+                            keep(&mut stderr, &data);
+                            if let Some(marker) = pending_prompt {
+                                let scan = start.saturating_sub(marker.len() - 1);
+                                if let Some(offset) = stderr[scan..].windows(marker.len()).position(|bytes| bytes == marker) {
+                                    stderr.drain(scan + offset..scan + offset + marker.len());
+                                    pending_prompt = None;
+                                    let mut line = Zeroizing::new(target.secret.password.as_bytes().to_vec());
+                                    line.push(b'\n');
+                                    channel.data(line.as_slice()).await.map_err(|e| conn::describe(&e))?;
+                                    channel.eof().await.map_err(|e| conn::describe(&e))?;
+                                }
+                            }
+                        }
                         ChannelMsg::ExitStatus { exit_status } => status = Some(exit_status.to_string()),
                         ChannelMsg::ExitSignal { signal_name, .. } => status = Some(format!("tín hiệu {signal_name:?}")),
                         _ => {}
@@ -262,7 +306,11 @@ impl Runner {
             let mut out = format!("Mã thoát: {}\n", status.as_deref().unwrap_or("không rõ"));
             section(&mut out, "stdout", &stdout);
             section(&mut out, "stderr", &stderr);
-            Ok(out)
+            if status.as_deref() == Some("0") {
+                Ok(out)
+            } else {
+                Err(out)
+            }
         })
     }
 
@@ -492,11 +540,25 @@ impl Runner {
     }
 }
 
+fn shell_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+/// Elevate the whole script so redirects, pipelines and builtins run as root too.
+fn sudo_command(command: &str, prompt: Option<&str>) -> String {
+    // With NOPASSWD, sudo never prompts. Signal readiness and wait for EOF
+    // before running user code so its output cannot be mistaken for the prompt.
+    let ready = if prompt.is_some() { "printf '\\000'\ncat >/dev/null\n" } else { "" };
+    let script = shell_quote(&format!("{ready}exec </dev/null\n{command}"));
+    let options = prompt.map_or_else(|| "-n".to_owned(), |prompt| format!("-S -p {}", shell_quote(prompt)));
+    format!("if [ \"$(id -u)\" = 0 ]; then exec /bin/sh -c {script}; else exec sudo {options} -- /bin/sh -c {script}; fi")
+}
+
 /// `command` run from `cwd`, followed by the exit code and final folder.
 fn shell_script(command: &str, cwd: &str) -> String {
     let mut script = String::new();
     if !cwd.is_empty() {
-        script.push_str(&format!("cd '{}' 2>/dev/null\n", cwd.replace('\'', "'\\''")));
+        script.push_str(&format!("cd {} 2>/dev/null\n", shell_quote(cwd)));
     }
     script.push_str(command.trim_end());
     // `$?` is read before printf runs, so it is the command's exit code.
@@ -591,6 +653,22 @@ fn format_outcome(outcome: &Outcome) -> String {
 mod tests {
     use super::*;
     use crate::db::driver::{Column, ResultSet};
+
+    #[test]
+    fn sudo_wraps_pipeline_and_redirection_in_one_shell() {
+        let command = "printf '%s' \"it's ready\" | tee /tmp/deploy > /tmp/result";
+        let script = "'exec </dev/null\nprintf '\\''%s'\\'' \"it'\\''s ready\" | tee /tmp/deploy > /tmp/result'";
+        let prefix = format!("if [ \"$(id -u)\" = 0 ]; then exec /bin/sh -c {script};");
+        assert_eq!(
+            sudo_command(command, None),
+            format!("{prefix} else exec sudo -n -- /bin/sh -c {script}; fi")
+        );
+        let script = format!("'printf '\\''\\000'\\''\ncat >/dev/null\n{}", &script[1..]);
+        assert_eq!(
+            sudo_command(command, Some("[sudo prompt]")),
+            format!("if [ \"$(id -u)\" = 0 ]; then exec /bin/sh -c {script}; else exec sudo -S -p '[sudo prompt]' -- /bin/sh -c {script}; fi")
+        );
+    }
 
     #[test]
     fn phone_commands_report_code_and_folder() {
