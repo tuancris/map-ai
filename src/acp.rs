@@ -31,7 +31,7 @@ const SETUP_TIMEOUT: Duration = Duration::from_secs(45);
 const LINE_LIMIT: usize = 4 * 1024 * 1024;
 
 pub fn supported(provider: Provider) -> bool {
-    matches!(provider, Provider::Cursor | Provider::Antigravity)
+    matches!(provider, Provider::Grok | Provider::Antigravity)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -69,7 +69,7 @@ impl Key {
     }
 
     fn mode(&self) -> Option<&'static str> {
-        (self.provider == Provider::Cursor).then_some("agent")
+        (self.provider == Provider::Grok).then_some("agent")
     }
 }
 
@@ -717,7 +717,7 @@ mod tests {
     #[test]
     fn acp_uses_full_access_and_explicit_cursor_agent_mode() {
         let model = provider::ModelChoice::default();
-        let cursor = Key::new(Provider::Cursor, "/tmp".into(), &model, Default::default(), None);
+        let cursor = Key::new(Provider::Grok, "/tmp".into(), &model, Default::default(), None);
         assert_eq!(cursor.mode(), Some("agent"));
         assert!(cursor.launch.windows(2).any(|pair| pair == ["--sandbox", "disabled"]));
         assert!(cursor.launch.iter().any(|arg| arg == "--force"));
@@ -768,7 +768,7 @@ mod tests {
     #[test]
     #[ignore = "runs the signed-in Cursor agent and uses account quota"]
     fn authenticated_cursor_reuses_warm_agent() {
-        live_turns(Provider::Cursor);
+        live_turns(Provider::Grok);
     }
 
     #[test]

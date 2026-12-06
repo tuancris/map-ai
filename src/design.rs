@@ -118,8 +118,9 @@ pub fn provider_color(provider: Provider) -> Color32 {
     match provider {
         Provider::Codex => Color32::from_rgb(16, 143, 112),
         Provider::Claude => Color32::from_rgb(217, 119, 87),
-        Provider::Cursor => Color32::from_rgb(127, 119, 160),
+        Provider::Grok => Color32::from_rgb(127, 119, 160),
         Provider::Antigravity => Color32::from_rgb(66, 133, 244),
+        Provider::Free => Color32::from_rgb(22, 163, 102),
     }
 }
 
@@ -1376,11 +1377,12 @@ fn agent_logo(ctx: &egui::Context, provider: Provider) -> egui::TextureHandle {
     let (name, png): (&str, &[u8]) = match provider {
         Provider::Codex => ("codex", include_bytes!("../assets/agents/codex.png")),
         Provider::Claude => ("claude", include_bytes!("../assets/agents/claude.png")),
-        Provider::Cursor => ("cursor", include_bytes!("../assets/agents/cursor.png")),
+        Provider::Grok => ("cursor", include_bytes!("../assets/agents/cursor.png")),
         Provider::Antigravity => (
             "antigravity",
             include_bytes!("../assets/agents/antigravity.png"),
         ),
+        Provider::Free => ("free", include_bytes!("../assets/agents/free.png")),
     };
     let id = egui::Id::new(("agent-logo", name));
     if let Some(texture) = ctx.data(|data| data.get_temp(id)) {

@@ -8,6 +8,144 @@ use std::{
 
 const PERIOD: Duration = Duration::from_secs(10);
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// How often Map AI asks GitHub for a newer release.
+const REMOTE_PERIOD: Duration = Duration::from_secs(30 * 60);
+const RELEASES: &str = "https://api.github.com/repos/tuancris/map-ai/releases/latest";
+const INSTALLER_LIMIT: u64 = 600_000_000;
+
+/// Asks GitHub for the latest release and, when it is newer than this build,
+/// downloads this platform's installer into the local update feed
+/// (`<root>/updates`). The regular feed check then announces it.
+fn fetch_latest(root: &Path) -> io::Result<()> {
+    fetch_newer_than(root, VERSION)
+}
+
+fn fetch_newer_than(root: &Path, current: &str) -> io::Result<()> {
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Write};
+    let other = |message: String| io::Error::other(message);
+    let mut response = crate::free::http()
+        .get(RELEASES)
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .config()
+        .timeout_global(Some(Duration::from_secs(30)))
+        .build()
+        .call()
+        .map_err(|error| other(error.to_string()))?;
+    if !response.status().is_success() {
+        return Err(other(format!("GitHub trả về mã {}", response.status())));
+    }
+    let release: serde_json::Value = response
+        .body_mut()
+        .read_json()
+        .map_err(|error| other(error.to_string()))?;
+    let tag = release["tag_name"].as_str().unwrap_or_default();
+    let version = tag.trim_start_matches('v');
+    let Some(remote) = version_numbers(version) else {
+        return Ok(());
+    };
+    if version_numbers(current).is_none_or(|current| remote <= current)
+        || release["draft"] == true
+        || release["prerelease"] == true
+    {
+        return Ok(());
+    }
+    let folder = root.join("updates");
+    let name = installer_name(version)?;
+    let target = folder.join(&name);
+    let known = fs::read_to_string(folder.join("latest-version"))
+        .ok()
+        .and_then(|text| version_numbers(text.trim()));
+    if known.is_some_and(|known| known >= remote) && target.is_file() {
+        return Ok(());
+    }
+    // The macOS disk images are attached by CI a few minutes after publishing.
+    let Some(asset) = release["assets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|asset| asset["name"] == name.as_str())
+    else {
+        return Ok(());
+    };
+    let url = asset["browser_download_url"].as_str().unwrap_or_default();
+    if !url.starts_with("https://github.com/tuancris/map-ai/releases/download/") {
+        return Err(other("Địa chỉ tải bản cập nhật không hợp lệ".into()));
+    }
+    let size = asset["size"].as_u64().unwrap_or(0);
+    if size == 0 || size > INSTALLER_LIMIT {
+        return Err(other("Kích thước bộ cài không hợp lệ".into()));
+    }
+    let expected = asset["digest"]
+        .as_str()
+        .and_then(|digest| digest.strip_prefix("sha256:"))
+        .map(str::to_ascii_lowercase);
+    fs::create_dir_all(&folder)?;
+    let partial = folder.join(format!(".{name}.download"));
+    let download = (|| -> io::Result<()> {
+        let response = crate::free::http()
+            .get(url)
+            .config()
+            .timeout_global(Some(Duration::from_secs(30 * 60)))
+            .build()
+            .call()
+            .map_err(|error| other(error.to_string()))?;
+        if !response.status().is_success() {
+            return Err(other(format!("Tải bộ cài lỗi {}", response.status())));
+        }
+        let mut reader = response
+            .into_body()
+            .into_with_config()
+            .limit(INSTALLER_LIMIT)
+            .reader();
+        let mut file = fs::File::create(&partial)?;
+        let mut hasher = Sha256::new();
+        let mut written = 0u64;
+        let mut buffer = vec![0u8; 64 * 1024];
+        loop {
+            let n = reader.read(&mut buffer)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buffer[..n]);
+            file.write_all(&buffer[..n])?;
+            written += n as u64;
+        }
+        file.sync_all()?;
+        if written != size {
+            return Err(other("Bộ cài tải về không đủ dung lượng".into()));
+        }
+        let actual: String = hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        if expected.as_ref().is_some_and(|expected| *expected != actual) {
+            return Err(other("Bộ cài tải về không khớp mã kiểm tra".into()));
+        }
+        Ok(())
+    })();
+    if let Err(error) = download {
+        let _ = fs::remove_file(&partial);
+        return Err(error);
+    }
+    fs::rename(&partial, &target)?;
+    let pending = folder.join(".latest-version.download");
+    fs::write(&pending, format!("{version}\n"))?;
+    fs::rename(&pending, folder.join("latest-version"))?;
+    // Older installers are no longer needed.
+    if let Ok(entries) = fs::read_dir(&folder) {
+        for entry in entries.flatten() {
+            let file = entry.file_name();
+            let file = file.to_string_lossy();
+            if file.starts_with("MapAI-") && file != name.as_str() {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+    Ok(())
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum Status {
@@ -70,6 +208,8 @@ fn installer_name(version: &str) -> io::Result<String> {
 
 pub struct Updater {
     last_checked: Option<Instant>,
+    last_remote: Option<Instant>,
+    remote: Option<mpsc::Receiver<io::Result<()>>>,
     announced: Option<String>,
     destination: Option<PathBuf>,
     preparing: Option<mpsc::Receiver<Result<crate::install_update::Prepared, String>>>,
@@ -83,6 +223,8 @@ impl Default for Updater {
     fn default() -> Self {
         Self {
             last_checked: None,
+            last_remote: None,
+            remote: None,
             announced: None,
             destination: crate::install_update::installed_bundle(),
             preparing: None,
@@ -103,6 +245,32 @@ impl Updater {
         can_install: bool,
     ) {
         let first_check = self.last_checked.is_none();
+        if self.remote.is_none()
+            && self.last_remote.is_none_or(|last| last.elapsed() >= REMOTE_PERIOD)
+        {
+            self.last_remote = Some(Instant::now());
+            let (send, receive) = mpsc::channel();
+            let folder = root.to_path_buf();
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let _ = send.send(fetch_latest(&folder));
+                ctx.request_repaint();
+            });
+            self.remote = Some(receive);
+        }
+        if let Some(receiver) = &self.remote {
+            match receiver.try_recv() {
+                Ok(result) => {
+                    self.remote = None;
+                    // Offline or rate limited: try again on the next period, quietly.
+                    if result.is_ok() {
+                        self.refresh(root);
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.remote = None,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
         let elapsed = self.last_checked.map_or(PERIOD, |last| last.elapsed());
         if elapsed >= PERIOD {
             self.refresh(root);
@@ -317,6 +485,11 @@ impl Updater {
         if refresh {
             self.install_error = None;
             self.refresh(root);
+            // Ask GitHub again on the next frame unless a check is already running.
+            if self.remote.is_none() {
+                self.last_remote = None;
+            }
+            ui.ctx().request_repaint();
         }
     }
 }
@@ -331,5 +504,21 @@ mod tests {
         for invalid in ["0.2", "0.2.1.1", "0.2.1/../foo", "0.+2.1", "0..1"] {
             assert_eq!(version_numbers(invalid), None);
         }
+    }
+
+    #[test]
+    #[ignore = "downloads the latest release from GitHub"]
+    fn live_github_release_reaches_the_feed() {
+        let root = std::env::temp_dir().join(format!("mapai-update-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fetch_newer_than(&root, "0.0.1").unwrap();
+        let version = fs::read_to_string(root.join("updates/latest-version")).unwrap();
+        let installer = root.join("updates").join(installer_name(version.trim()).unwrap());
+        assert!(fs::metadata(&installer).unwrap().len() > 1_000_000);
+        // Already present: no second download.
+        fetch_newer_than(&root, "0.0.1").unwrap();
+        // Same version as the release: nothing to do.
+        fetch_newer_than(&root, version.trim()).unwrap();
+        let _ = fs::remove_dir_all(&root);
     }
 }

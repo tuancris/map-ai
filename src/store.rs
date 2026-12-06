@@ -190,14 +190,14 @@ pub fn initialize(dir: &Path) -> io::Result<State> {
                                 });
                             }
                         }
-                        Provider::Cursor | Provider::Antigravity if chat.profile.is_empty() => {
+                        Provider::Grok | Provider::Antigravity if chat.profile.is_empty() => {
                             chat.remote = None;
                         }
                         _ => {}
                     }
                     chat.previous_sessions.retain(|session| {
                         !session.profile.is_empty()
-                            || !matches!(session.provider, Provider::Cursor | Provider::Antigravity)
+                            || !matches!(session.provider, Provider::Grok | Provider::Antigravity)
                     });
                 }
                 state.isolated_agent_history = true;

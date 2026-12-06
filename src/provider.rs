@@ -10,8 +10,11 @@ pub enum Provider {
     #[default]
     Codex,
     Claude,
-    Cursor,
+    #[serde(alias = "Cursor")]
+    Grok,
     Antigravity,
+    #[serde(alias = "Kilo")]
+    Free,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -71,21 +74,27 @@ pub fn model_args(provider: Provider, choice: &ModelChoice) -> Vec<String> {
             Provider::Claude | Provider::Antigravity => {
                 args.extend(["--effort".into(), choice.effort.clone()])
             }
-            Provider::Cursor => {}
+            Provider::Grok | Provider::Free => {}
         }
     }
     args
 }
 
 impl Provider {
-    pub const ALL: [Self; 4] = [Self::Codex, Self::Claude, Self::Cursor, Self::Antigravity];
+    pub const ALL: [Self; 5] = [Self::Codex, Self::Claude, Self::Grok, Self::Antigravity, Self::Free];
+
+    /// Built-in agent that needs no CLI, account or API key.
+    pub fn builtin(self) -> bool {
+        self == Self::Free
+    }
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Codex => "Codex",
             Self::Claude => "Claude",
-            Self::Cursor => "Cursor",
+            Self::Grok => "Grok",
             Self::Antigravity => "Antigravity",
+            Self::Free => "Miễn phí",
         }
     }
 
@@ -93,8 +102,9 @@ impl Provider {
         match self {
             Self::Codex => "Tài khoản ChatGPT",
             Self::Claude => "Tài khoản Claude",
-            Self::Cursor => "Tài khoản Cursor",
+            Self::Grok => "Tài khoản Grok (Cursor)",
             Self::Antigravity => "Tài khoản Google",
+            Self::Free => "Không cần tài khoản (Kilo AI Gateway)",
         }
     }
 
@@ -102,8 +112,9 @@ impl Provider {
         match self {
             Self::Codex => "codex",
             Self::Claude => "claude",
-            Self::Cursor => "cursor-agent",
+            Self::Grok => "cursor-agent",
             Self::Antigravity => "agy",
+            Self::Free => "kilo-free",
         }
     }
 
@@ -111,12 +122,17 @@ impl Provider {
         match self {
             Self::Codex => "https://developers.openai.com/codex/cli",
             Self::Claude => "https://code.claude.com/docs/en/quickstart",
-            Self::Cursor => "https://cursor.com/docs/cli/installation",
+            Self::Grok => "https://cursor.com/docs/cli/installation",
             Self::Antigravity => "https://antigravity.google/docs/cli-install",
+            Self::Free => crate::free::DOCS,
         }
     }
 
     pub fn find(self) -> Option<PathBuf> {
+        if self.builtin() {
+            // Runs inside Map AI itself.
+            return env::current_exe().ok();
+        }
         if crate::engines::supported(self) {
             let binary = crate::engines::path(&crate::store::root(), self);
             if usable(&binary) {
@@ -136,7 +152,7 @@ impl Provider {
             ));
         }
         let mut names = crate::platform::executable_names(self.executable());
-        if self == Self::Cursor {
+        if self == Self::Grok {
             // The official installer also links the CLI as `agent`.
             names.extend(crate::platform::executable_names("agent"));
         }
@@ -150,17 +166,18 @@ impl Provider {
 
     /// Every agent can keep extra signed-in accounts in Map AI's own folders.
     pub fn profile_env(self) -> Option<&'static str> {
-        Some(match self {
-            Self::Codex => "CODEX_HOME",
-            Self::Claude => "CLAUDE_CONFIG_DIR",
+        match self {
+            Self::Codex => Some("CODEX_HOME"),
+            Self::Claude => Some("CLAUDE_CONFIG_DIR"),
             // Both store login under the home folder (and a fixed Keychain item),
             // so a profile gets its own home plus a separate credential slot.
-            Self::Cursor | Self::Antigravity => "HOME",
-        })
+            Self::Grok | Self::Antigravity => Some("HOME"),
+            Self::Free => None,
+        }
     }
 
     pub fn profile_path(self, root: &Path, profile: &str) -> PathBuf {
-        if profile.is_empty() && matches!(self, Self::Cursor | Self::Antigravity) {
+        if profile.is_empty() && matches!(self, Self::Grok | Self::Antigravity) {
             return root.join("agent-homes").join(self.executable());
         }
         root.join("accounts").join(self.executable()).join(profile)
@@ -168,7 +185,7 @@ impl Provider {
 
     /// Home folder the CLI sees for the selected profile.
     pub fn home(self, root: &Path, profile: &str) -> Option<PathBuf> {
-        if !matches!(self, Self::Cursor | Self::Antigravity) {
+        if !matches!(self, Self::Grok | Self::Antigravity) {
             crate::platform::home()
         } else {
             Some(self.profile_path(root, profile))
@@ -181,7 +198,7 @@ impl Provider {
         root: &Path,
         profile: &str,
     ) -> io::Result<Option<Vec<(&'static str, std::ffi::OsString)>>> {
-        if profile.is_empty() && !matches!(self, Self::Cursor | Self::Antigravity) {
+        if self.builtin() || (profile.is_empty() && !matches!(self, Self::Grok | Self::Antigravity)) {
             return Ok(None);
         }
         if profile.len() > 40
@@ -199,7 +216,7 @@ impl Provider {
         Ok(Some(match self {
             Self::Codex => vec![("CODEX_HOME", path.into_os_string())],
             Self::Claude => vec![("CLAUDE_CONFIG_DIR", path.into_os_string())],
-            Self::Cursor => {
+            Self::Grok => {
                 mirror_home(&path, ".cursor")?;
                 let config = path.join(".cursor");
                 fs::create_dir_all(&config)?;
@@ -218,6 +235,7 @@ impl Provider {
                 vars.push(("ANTIGRAVITY_CREDENTIAL_SCOPE", format!("mapai-{profile}").into()));
                 vars
             }
+            Self::Free => unreachable!(),
         }))
     }
 
@@ -225,8 +243,9 @@ impl Provider {
         match self {
             Self::Codex => "OPENAI_API_KEY",
             Self::Claude => "ANTHROPIC_API_KEY",
-            Self::Cursor => "CURSOR_API_KEY",
+            Self::Grok => "CURSOR_API_KEY",
             Self::Antigravity => "GOOGLE_API_KEY",
+            Self::Free => "KILO_API_KEY",
         }
     }
 
@@ -234,7 +253,7 @@ impl Provider {
         match (self, logout) {
             (Self::Claude, false) => &["auth", "login"],
             (Self::Claude, true) => &["auth", "logout"],
-            (Self::Antigravity, _) => &[],
+            (Self::Antigravity | Self::Free, _) => &[],
             (_, true) => &["logout"],
             (_, false) => &["login"],
         }
@@ -242,7 +261,7 @@ impl Provider {
 
     pub fn execution_flags(self) -> &'static [&'static str] {
         match self {
-            Self::Cursor => &["--force", "--trust", "--sandbox", "disabled"],
+            Self::Grok => &["--force", "--trust", "--sandbox", "disabled"],
             Self::Antigravity => &[
                 "--dangerously-skip-permissions",
                 "--sandbox=false",
@@ -263,13 +282,14 @@ impl Provider {
                 "--verbose",
                 "--include-partial-messages",
             ],
-            Self::Cursor => &[
+            Self::Grok => &[
                 "--print",
                 "--output-format",
                 "stream-json",
                 "--stream-partial-output",
             ],
             Self::Antigravity => &["--output-format", "stream-json"],
+            Self::Free => &[],
         };
         let mut args: Vec<String> = flags.iter().map(|flag| (*flag).into()).collect();
         args.extend(self.execution_flags().iter().map(|flag| (*flag).into()));
@@ -299,7 +319,7 @@ impl Provider {
                 // The prompt is read from stdin to preserve multiline text and keep it off argv.
                 return args;
             }
-            Self::Cursor => {
+            Self::Grok => {
                 if let Some(id) = session {
                     args.extend(["--resume".into(), id.into()]);
                 }
@@ -312,6 +332,7 @@ impl Provider {
                 args.push(format!("--print={prompt}"));
                 return args;
             }
+            Self::Free => {}
         }
         args.push(prompt.into());
         args
@@ -498,7 +519,7 @@ pub fn parse(provider: Provider, value: &Value, had_text: bool) -> Vec<Update> {
             "result" => push(&mut out, field(value, "result"), Update::Final),
             _ => {}
         },
-        Provider::Cursor => match kind {
+        Provider::Grok => match kind {
             "assistant" if !value["timestamp_ms"].is_null() && value["model_call_id"].is_null() => {
                 for block in blocks(value) {
                     push(&mut out, field(block, "text"), Update::Delta);
@@ -518,6 +539,7 @@ pub fn parse(provider: Provider, value: &Value, had_text: bool) -> Vec<Update> {
             "result" => push(&mut out, field(value, "result"), Update::Final),
             _ => {}
         },
+        Provider::Free => {}
         Provider::Antigravity => match field(value, "event") {
             "init" => push(&mut out, field(value, "conversation_id"), Update::Session),
             "step_update" => {
@@ -588,11 +610,11 @@ mod tests {
         }), false).as_slice(), [Update::Delta(text)] if text=="chào"));
         let cursor_message = json!({"type":"assistant","timestamp_ms":1,"message":{"content":[{"type":"text","text":"a"}]}});
         assert!(
-            matches!(parse(Provider::Cursor, &cursor_message, false).as_slice(), [Update::Delta(text)] if text=="a")
+            matches!(parse(Provider::Grok, &cursor_message, false).as_slice(), [Update::Delta(text)] if text=="a")
         );
         let mut duplicate = cursor_message;
         duplicate["model_call_id"] = json!("call-1");
-        assert!(parse(Provider::Cursor, &duplicate, true).is_empty());
+        assert!(parse(Provider::Grok, &duplicate, true).is_empty());
         assert!(matches!(parse(Provider::Antigravity, &json!({
             "event":"step_update", "step_update":{"step_type":"tool","state":"DONE","tool_name":"run_command",
             "tool_info":{"parameters":{"CommandLine":"echo ok"}}}
@@ -601,14 +623,15 @@ mod tests {
 
     #[test]
     fn resumes_explicit_sessions_in_full_agent_mode() {
-        for provider in Provider::ALL {
+        for provider in Provider::ALL.into_iter().filter(|p| !p.builtin()) {
             let args = provider.args("hello", Some("same-session"));
             assert!(args.iter().any(|a| a == "same-session"));
             let expected = match provider {
                 Provider::Codex => "sandbox_mode=\"danger-full-access\"",
                 Provider::Claude => "bypassPermissions",
-                Provider::Cursor => "--force",
+                Provider::Grok => "--force",
                 Provider::Antigravity => "--dangerously-skip-permissions",
+                Provider::Free => unreachable!(),
             };
             assert!(args.iter().any(|arg| arg == expected));
         }

@@ -2,7 +2,7 @@
 
 **A lightweight desktop workspace for four AI agents, SSH, and databases.**
 
-Keep Codex, Claude Code, Cursor Agent, and Antigravity available without leaving four desktop interfaces open. Map AI runs each agent through its CLI and gives it a native desktop chat with streaming replies, image attachments, and file diffs. Switch agents in the same conversation and carry recent context forward.
+Keep Codex, Claude Code, Grok (Cursor Agent), and Antigravity available without leaving four desktop interfaces open, plus a built-in free agent that needs no account. Map AI runs each agent through its CLI and gives it a native desktop chat with streaming replies, image attachments, and file diffs. Switch agents in the same conversation and carry recent context forward.
 
 The Windows and macOS interface is built in Rust with egui. It has no embedded browser or Electron runtime. The same window also handles SSH, SFTP, and SQL, so you can work with the agent, open a server terminal, and inspect a database from one workspace.
 
@@ -34,7 +34,7 @@ Check [GitHub Releases](https://github.com/tuancris/map-ai/releases) for availab
 
 ## Get started
 
-1. Open Accounts (**Tài khoản**), select a provider, and sign in through its browser authentication flow. If Claude shows an authorization code, paste it into Map AI. **Cài và đăng nhập** installs the required CLI for all four providers on Windows x64 and for Cursor and Antigravity on macOS.
+1. Open Accounts (**Tài khoản**), select a provider, and sign in through its browser authentication flow. If Claude shows an authorization code, paste it into Map AI. **Cài và đăng nhập** installs the required CLI for all four providers on Windows x64 and for Grok and Antigravity on macOS. The **Miễn phí** provider works immediately with no sign-in.
 2. Start a chat, or use **+** to open a project folder and attach files or directories by path. Chats without a project use their own working directory. Up to four chats can run at once.
 3. Use **Enter** to send a message and **Shift+Enter** for a line break. While a turn runs, new messages queue in order. Use **Gửi ngay** to interrupt the current turn, keep its partial response, and send that queued message next.
 4. Select any text in the conversation and press **Ctrl+C** on Windows or **Cmd+C** on macOS. Hover over a citation to see its destination. Click a web citation to open it in your default browser, or a changed file to open its diff.
@@ -46,10 +46,13 @@ Check [GitHub Releases](https://github.com/tuancris/map-ai/releases) for availab
 | --- | --- | --- |
 | Codex | ChatGPT browser sign-in through Codex App Server | Default CLI profile or an isolated profile via `CODEX_HOME` |
 | Claude | Browser sign-in with a code prompt in Map AI when needed | Default CLI profile or an isolated profile via `CLAUDE_CONFIG_DIR` |
-| Cursor | Browser sign-in through Cursor Agent | Default CLI profile or an isolated home with file-based login |
+| Grok | Browser sign-in through Cursor Agent (Cursor now ships Grok) | Default CLI profile or an isolated home with file-based login |
 | Antigravity | Google browser sign-in through ACP | Default CLI profile or an isolated home |
+| Miễn phí | None. Built-in agent on Kilo AI Gateway free models | Not needed |
 
-Use **Thêm và đăng nhập** to add separate accounts and switch between them from the chat header. Model and reasoning options are stored per profile where supported. Open **Hạn mức** to view available usage and reset times for Codex, Claude, and Antigravity, or to open Cursor's usage page.
+The **Miễn phí** provider is a small agent built into Map AI. It calls free models through the public [Kilo AI Gateway](https://kilo.ai/docs/gateway) (`kilo-auto/free` by default) and runs shell, file and search tools in the chat's folder. Kilo limits anonymous use to about 200 requests per hour per IP, and free upstream models may log prompts, so do not send secrets through it. When a model is rate limited, Map AI switches to another free model. Image attachments are not supported.
+
+Use **Thêm và đăng nhập** to add separate accounts and switch between them from the chat header. Model and reasoning options are stored per profile where supported. Open **Hạn mức** to view available usage and reset times for Codex, Claude, and Antigravity, or to open Grok's (Cursor) usage page.
 
 In **Tài khoản**, open **Phân tích** next to a signed-in Claude or Codex account to see its current five-hour limit and the last recorded window. The device table shows tokens reported by agents run from Map AI and each device's share of those recorded tokens. The provider's account-wide percentage can include usage from other apps, and its subscription budget has no fixed conversion to raw tokens.
 
@@ -96,7 +99,7 @@ Open the terminal icon in the sidebar or press **Ctrl+3** on Windows or **Cmd+3*
 
 Windows and macOS share the Rust code in `src/`. Desktop installers are written to `dist/`. Android code lives in [android/](android/) and Gradle places APKs in `android/app/build/outputs/apk/`. The Android release signing key and its configuration belong outside Git.
 
-Desktop packaging also stages installers for the local in-app update feed. GitHub Releases hosts downloads for other machines. Install those builds by opening the downloaded installer or DMG.
+Desktop packaging also stages installers for the local in-app update feed. From 0.6.27 the app also checks [GitHub Releases](https://github.com/tuancris/map-ai/releases) every 30 minutes, downloads this platform's installer, verifies its SHA-256 digest, and shows the update dialog. Earlier builds need one manual install from GitHub.
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the desktop architecture and [installer/windows/README-Windows.md](installer/windows/README-Windows.md) for the Windows installer. Map AI uses egui and native platform integration. It stores desktop history locally and runs provider CLIs under the account that opened the app.
 

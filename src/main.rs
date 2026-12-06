@@ -5,6 +5,7 @@ mod design;
 mod diff_view;
 mod engines;
 mod file_diff;
+mod free;
 #[cfg_attr(windows, path = "install_update_windows.rs")]
 mod install_update;
 mod markdown;
@@ -178,7 +179,7 @@ struct MapAi {
     confirm_account_removal: Option<AccountKey>,
     account_provider: Provider,
     new_profile: String,
-    installed: [bool; 4],
+    installed: [bool; 5],
     catalogs: HashMap<AccountKey, CatalogState>,
     auth_job: Option<AuthJob>,
     auth_code: String,
@@ -701,7 +702,7 @@ impl MapAi {
                 self.remote.forward(*id, index, &event);
                 match event {
                     Event::Update(Update::Session(session)) => {
-                        if matches!(chat.provider, Provider::Cursor | Provider::Antigravity) {
+                        if matches!(chat.provider, Provider::Grok | Provider::Antigravity) {
                             chat.remote = Some(session);
                         }
                     }
@@ -1210,6 +1211,11 @@ impl MapAi {
             self.confirm_delete = None;
             return;
         };
+        let free_sessions: Vec<String> = chat
+            .sessions()
+            .filter(|session| session.provider == Provider::Free)
+            .map(|session| session.id.clone())
+            .collect();
         let codex: Vec<_> = chat
             .sessions()
             .filter(|session| session.provider == Provider::Codex)
@@ -1221,7 +1227,7 @@ impl MapAi {
             || chat.turns.iter().any(|turn| {
                 matches!(
                     turn.provider,
-                    Some(Provider::Cursor | Provider::Antigravity)
+                    Some(Provider::Grok | Provider::Antigravity)
                 )
             });
         let mut cancel = false;
@@ -1252,6 +1258,12 @@ impl MapAi {
             });
         if cancel || delete || local_only || dialog.should_close() {
             self.confirm_delete = None;
+        }
+        if delete {
+            // Kilo conversations live only in Map AI's own folder.
+            for session in &free_sessions {
+                free::delete_session(&self.root, session);
+            }
         }
         if delete && has_codex_thread {
             let root = self.root.clone();
@@ -3190,6 +3202,9 @@ impl MapAi {
     }
 
     fn account_status(&self, provider: Provider, profile: &str) -> (&'static str, bool) {
+        if provider.builtin() {
+            return ("Sẵn sàng, không cần đăng nhập", true);
+        }
         if self
             .auth_job
             .as_ref()
@@ -3286,6 +3301,12 @@ impl MapAi {
                 ui.horizontal(|ui| {
                     ui.label(design::headline(p.account(), 15.0));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if p.builtin() {
+                            if ui.add(design::quiet("Tìm hiểu Kilo Gateway")).clicked() {
+                                let _ = platform::open(p.docs());
+                            }
+                            return;
+                        }
                         ui.menu_button(cli_help, |ui| {
                             if ui.button("Hướng dẫn cài").clicked() {
                                 let _ = platform::open(p.docs());
@@ -3323,6 +3344,16 @@ impl MapAi {
                     }
                 }
 
+                if p.builtin() {
+                    ui.add_space(4.0);
+                    design::connection(ui, "Sẵn sàng, không cần đăng nhập", true);
+                    ui.add_space(4.0);
+                    design::feedback(ui, design::Feedback::Info, crate::free::PRIVACY, false);
+                    ui.add_space(4.0);
+                    ui.label(design::note(
+                        "Chọn \"Miễn phí\" khi tạo chat mới. Model tự động chuyển sang model miễn phí khác khi một model bị quá tải.",
+                    ));
+                }
                 let mut open_antigravity = false;
                 let mut analyze = None;
                 let profiles = std::iter::once("").chain(
@@ -3337,7 +3368,7 @@ impl MapAi {
                     .id_salt("saved-accounts")
                     .max_height((ctx.screen_rect().height() - 300.0).clamp(180.0, 420.0))
                     .show(ui, |ui| {
-                        for profile in profiles.filter(|_| ready) {
+                        for profile in profiles.filter(|_| ready && !p.builtin()) {
                             let name = self.account_name(p, profile);
                             let (status, connected) = self.account_status(p, profile);
                             let selected = active.as_deref() == Some(profile);

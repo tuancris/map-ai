@@ -153,6 +153,9 @@ pub(crate) fn execute_for_test(req: Request, stop: &AtomicBool, emit: impl FnMut
 
 fn execute(req: Request, stop: &AtomicBool, mut emit: impl FnMut(Update)) -> Result<(), String> {
     let provider = req.provider;
+    if provider == Provider::Free {
+        return crate::free::run(&req, stop, &mut emit);
+    }
     let bin = provider.find().ok_or_else(|| {
         format!(
             "Chưa tìm thấy CLI của {}. Mở mục Tài khoản để cài.",
@@ -240,7 +243,7 @@ fn execute(req: Request, stop: &AtomicBool, mut emit: impl FnMut(Update)) -> Res
         // (measured 0.3–1.4 s). The child is reaped off the turn's thread.
         if exited.is_none() && result_at.is_some_and(|at| at.elapsed() > Duration::from_millis(150))
         {
-            let cleanup = provider == Provider::Cursor;
+            let cleanup = provider == Provider::Grok;
             thread::spawn(move || {
                 if cleanup {
                     // Cursor leaves a per-workspace worker-server (~250 MB) in its group.
@@ -311,7 +314,7 @@ fn execute(req: Request, stop: &AtomicBool, mut emit: impl FnMut(Update)) -> Res
             if !pipes_closed && end.elapsed() < Duration::from_millis(400) {
                 continue;
             }
-            if provider == Provider::Cursor {
+            if provider == Provider::Grok {
                 terminate(&mut child);
             }
             if !status.success() || !had_text {
@@ -436,8 +439,8 @@ pub fn drop_spare() {
 }
 
 pub(crate) fn turn_error(provider: Provider, message: &str) -> String {
-    if provider == Provider::Cursor && message.contains("--trust") {
-        return "Cursor từ chối chạy công cụ do chính sách tin cậy của CLI.".into();
+    if provider == Provider::Grok && message.contains("--trust") {
+        return "Grok (Cursor CLI) từ chối chạy công cụ do chính sách tin cậy của CLI.".into();
     }
     if provider == Provider::Antigravity {
         if message.contains("print timeout") {
@@ -515,6 +518,9 @@ pub fn read_usage(
     profile: &str,
 ) -> io::Result<crate::usage::Report> {
     use crate::usage;
+    if provider == Provider::Free {
+        return Ok(usage::Report::default());
+    }
     let binary = provider
         .find()
         .ok_or_else(|| io::Error::other("Chưa tìm thấy agent."))?;
@@ -560,6 +566,9 @@ pub fn read_usage(
 }
 
 pub fn catalog(root: &Path, provider: Provider, profile: &str) -> io::Result<Catalog> {
+    if provider == Provider::Free {
+        return crate::free::catalog();
+    }
     let binary = provider
         .find()
         .ok_or_else(|| io::Error::other("Chưa cài CLI."))?;
@@ -661,8 +670,9 @@ pub fn catalog(root: &Path, provider: Provider, profile: &str) -> io::Result<Cat
                 ))
             })?;
         }
-        Provider::Cursor | Provider::Antigravity => {
-            if provider == Provider::Cursor {
+        Provider::Free => unreachable!(),
+        Provider::Grok | Provider::Antigravity => {
+            if provider == Provider::Grok {
                 let status = command.args(["status", "--format", "json"]);
                 if let Ok(output) = collect_cli_output(status, false) {
                     if let Ok(value) = serde_json::from_slice::<Value>(&output) {
@@ -1601,18 +1611,18 @@ mod tests {
     fn new_profiles_are_isolated_from_the_default_login() {
         let root = env::temp_dir().join(format!("mapai-profiles-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
-        let cursor = catalog(&root, Provider::Cursor, "probe").unwrap();
+        let cursor = catalog(&root, Provider::Grok, "probe").unwrap();
         assert_eq!(
             cursor.signed_in,
             Some(false),
             "fresh Cursor profile must be signed out"
         );
-        let home = Provider::Cursor.profile_path(&root, "probe");
+        let home = Provider::Grok.profile_path(&root, "probe");
         assert!(
             home.join(".ssh").exists() || !crate::platform::home().unwrap().join(".ssh").exists()
         );
         assert!(!home.join(".cursor").is_symlink());
-        let default = catalog(&root, Provider::Cursor, "").unwrap();
+        let default = catalog(&root, Provider::Grok, "").unwrap();
         assert_eq!(
             default.signed_in,
             Some(true),

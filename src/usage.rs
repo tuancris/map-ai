@@ -435,7 +435,7 @@ impl Panel {
                 }
             }
         }
-        let refreshable = available && provider != Provider::Cursor;
+        let refreshable = available && provider != Provider::Grok;
         // Prefetch in the background so opening the panel shows numbers at once.
         let stale = self
             .updated
@@ -475,13 +475,13 @@ impl Panel {
                 design::divider(ui);
                 if !available {
                     ui.label(design::note("Đăng nhập tài khoản để xem hạn mức."));
-                } else if provider == Provider::Cursor {
+                } else if provider == Provider::Grok {
                     ui.label(design::note(
-                    "Cursor hiển thị số dư và ngày đặt lại trong bảng điều khiển theo gói của bạn.",
+                    "Grok (Cursor) hiển thị số dư và ngày đặt lại trong bảng điều khiển theo gói của bạn.",
                 ));
                     for (label, url) in [
                         (
-                            "Mở trang mức sử dụng Cursor",
+                            "Mở trang mức sử dụng Grok (Cursor)",
                             "https://cursor.com/dashboard",
                         ),
                         ("Mở mức sử dụng gói X", "https://grok.com/dashboard"),

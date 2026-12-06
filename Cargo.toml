@@ -1,6 +1,6 @@
 [package]
 name = "mach"
-version = "0.6.26"
+version = "0.6.27"
 edition = "2021"
 rust-version = "1.89"
 license = "MIT"
@@ -40,6 +40,8 @@ tokio-tungstenite = { version = "0.24", default-features = false, features = ["h
 qrcode = { version = "0.14", default-features = false }
 # Agent tools: decides which SQL an agent may run without asking (read-only check).
 sqlparser = { version = "0.64", default-features = false, features = ["std"] }
+# HTTPS for the free Kilo agent and the GitHub release check (rustls + ring, no aws-lc).
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "json"] }
 
 [profile.release]
 strip = true

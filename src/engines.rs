@@ -7,7 +7,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-const CURSOR_RELEASE: &str = "2026.11.22-e9042b2";
+const CURSOR_RELEASE: &str = "2026.12.04-3564be9";
 const AGY_MANIFEST: &str =
     "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests";
 
@@ -16,7 +16,7 @@ pub fn supported(provider: Provider) -> bool {
         return cfg!(all(windows, target_arch = "x86_64"));
     }
     (cfg!(target_os = "macos") || cfg!(windows))
-        && matches!(provider, Provider::Cursor | Provider::Antigravity)
+        && matches!(provider, Provider::Grok | Provider::Antigravity)
 }
 
 pub fn path(root: &Path, provider: Provider) -> PathBuf {
@@ -30,7 +30,7 @@ fn engine_file(provider: Provider) -> String {
     if cfg!(windows) {
         match provider {
             Provider::Codex => "bin/codex.exe".into(),
-            Provider::Cursor => format!("{name}.cmd"),
+            Provider::Grok => format!("{name}.cmd"),
             _ => format!("{name}.exe"),
         }
     } else {
@@ -140,7 +140,7 @@ fn install_staged(provider: Provider, stage: &Path) -> io::Result<()> {
                 "fa797c1bc7d4a3511da42622bae53a2b7f1276ae328c668f2bfef44635301caa",
             )?;
         }
-        Provider::Cursor => {
+        Provider::Grok => {
             let archive = stage.join(if cfg!(windows) {
                 "engine.zip"
             } else {
@@ -156,7 +156,7 @@ fn install_staged(provider: Provider, stage: &Path) -> io::Result<()> {
                     .arg("-C")
                     .arg(&bin)
                     .arg("--strip-components=1"),
-                "Không giải nén được Cursor Agent.",
+                "Không giải nén được Grok Agent (Cursor CLI).",
             )?;
         }
         Provider::Antigravity => {
@@ -201,6 +201,7 @@ fn install_staged(provider: Provider, stage: &Path) -> io::Result<()> {
         }
         #[cfg(not(all(windows, target_arch = "x86_64")))]
         Provider::Codex | Provider::Claude => unreachable!(),
+        Provider::Free => unreachable!(),
     }
     check(
         &mut crate::platform::cli(&bin.join(engine_file(provider))).arg("--version"),
