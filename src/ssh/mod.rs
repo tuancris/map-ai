@@ -86,6 +86,11 @@ struct Tab {
     /// Suggestion list painted last frame, so a click on it still counts
     /// after the terminal lost focus to the press.
     suggestions_rect: Option<Rect>,
+    /// What the suggestion list showed last frame (typed text, choices), so
+    /// arrow keys can move through it before the terminal sees them.
+    shown: Option<(String, Vec<String>)>,
+    /// Row picked with the arrow keys.
+    picked: Option<usize>,
 }
 
 impl Tab {
@@ -336,6 +341,8 @@ impl Workspace {
             typing: None,
             hidden_for: None,
             suggestions_rect: None,
+            shown: None,
+            picked: None,
             focus: true,
         });
         self.active = Some(id);
@@ -1911,6 +1918,10 @@ fn terminal(
         }
     }
 
+    if matches!(tab.state, State::Ready) && focused {
+        suggestion_keys(ui, tab);
+    }
+
     if matches!(tab.state, State::Ready) {
         if focused {
             let events = ui.input(|input| input.events.clone());
@@ -2085,6 +2096,63 @@ fn track_typing(tab: &mut Tab, host: u64, history: &History, events: &[egui::Eve
     }
 }
 
+/// Arrow keys move through the suggestion list shown last frame; Enter or
+/// Tab fills in the picked command. Keys are taken from the terminal only
+/// while the list is up (and Enter/Tab only once a row is picked), so the
+/// shell's own history and completion work as usual otherwise.
+fn suggestion_keys(ui: &mut egui::Ui, tab: &mut Tab) {
+    let Some((typed, choices)) = tab.shown.clone() else {
+        tab.picked = None;
+        return;
+    };
+    let current = tab.typing.and_then(|anchor| tab.view.shared.input_since(anchor, false));
+    if choices.is_empty() || current.as_deref() != Some(typed.as_str()) {
+        return;
+    }
+    let count = choices.len();
+    let mut picked = tab.picked.filter(|&at| at < count);
+    let mut accept = None;
+    ui.input_mut(|input| {
+        input.events.retain(|event| match event {
+            egui::Event::Key { key, pressed, modifiers, .. } if modifiers.is_none() => match key {
+                egui::Key::ArrowDown => {
+                    if *pressed {
+                        picked = Some(picked.map_or(0, |at| (at + 1) % count));
+                    }
+                    false
+                }
+                egui::Key::ArrowUp => {
+                    if *pressed {
+                        picked = Some(picked.map_or(count - 1, |at| (at + count - 1) % count));
+                    }
+                    false
+                }
+                egui::Key::Enter | egui::Key::Tab if picked.is_some() && accept.is_none() => {
+                    if *pressed {
+                        accept = picked;
+                    }
+                    false
+                }
+                _ => true,
+            },
+            _ => true,
+        });
+    });
+    tab.picked = picked;
+    if let Some(at) = accept {
+        fill_suggestion(tab, &typed, &choices[at]);
+    }
+}
+
+/// Types the rest of `choice` and hides the list until the input changes.
+fn fill_suggestion(tab: &mut Tab, typed: &str, choice: &str) {
+    tab.view.send(history::completion(typed, choice));
+    tab.hidden_for = Some(choice.to_string());
+    tab.picked = None;
+    tab.shown = None;
+    tab.focus = true;
+}
+
 /// Commands from the history matching what is typed, under the cursor.
 /// A click types the rest of the command; Enter then runs it as usual.
 fn command_suggestions(
@@ -2096,6 +2164,7 @@ fn command_suggestions(
     focused: bool,
     frame: &term::Frame,
 ) {
+    let previous = tab.shown.take().map(|(typed, _)| typed);
     let over_list = tab
         .suggestions_rect
         .take()
@@ -2117,8 +2186,13 @@ fn command_suggestions(
     }
     let choices = history.suggest(host, &typed, 6);
     if choices.is_empty() {
+        tab.picked = None;
         return;
     }
+    if previous.as_deref() != Some(typed.as_str()) {
+        tab.picked = None;
+    }
+    let picked = tab.picked.filter(|&at| at < choices.len());
     let palette = design::colors(ctx);
     let area = frame.response.rect;
     let width = (area.width() - 16.0).clamp(160.0, 560.0);
@@ -2144,10 +2218,12 @@ fn command_suggestions(
                     ui.set_width(width - 12.0);
                     ui.spacing_mut().item_spacing.y = 0.0;
                     let font = egui::FontId::monospace(12.5);
-                    for choice in &choices {
+                    for (at, choice) in choices.iter().enumerate() {
                         let (rect, response) = ui.allocate_exact_size(vec2(width - 12.0, row), Sense::click());
                         let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-                        if response.hovered() {
+                        if picked == Some(at) {
+                            ui.painter().rect_filled(rect, 6, palette.accent_soft);
+                        } else if response.hovered() {
                             ui.painter().rect_filled(rect, 6, palette.hover);
                         }
                         let galley = matched(ui, choice, &typed, font.clone(), rect.width() - 16.0, &palette);
@@ -2161,7 +2237,7 @@ fn command_suggestions(
                     ui.horizontal(|ui| {
                         ui.add_space(8.0);
                         ui.label(
-                            RichText::new("Lịch sử lệnh · bấm để điền, Enter để chạy · Esc để ẩn")
+                            RichText::new("Lịch sử lệnh · phím lên/xuống để chọn, Enter hoặc bấm để điền · Esc để ẩn")
                                 .size(11.0)
                                 .color(palette.faint),
                         );
@@ -2170,9 +2246,10 @@ fn command_suggestions(
         });
     tab.suggestions_rect = Some(shown.response.rect);
     if let Some(choice) = chosen {
-        tab.view.send(history::completion(&typed, &choice));
-        tab.focus = true;
+        fill_suggestion(tab, &typed, &choice);
         ctx.request_repaint();
+    } else {
+        tab.shown = Some((typed, choices));
     }
 }
 
