@@ -401,14 +401,6 @@ impl MapAi {
             self.notice = Some("Đợi ảnh trước xử lý xong rồi dán tiếp.".into());
             return true;
         }
-        if self
-            .images
-            .get(&id)
-            .is_some_and(|images| images.len() >= pasted_image::MAX_DRAFT_IMAGES)
-        {
-            self.notice = Some("Mỗi tin nhắn đính kèm tối đa 4 ảnh dán.".into());
-            return true;
-        }
         let (send, receive) = mpsc::channel();
         self.image_pending = Some((id, receive));
         let root = self.root.clone();
@@ -2974,20 +2966,32 @@ impl MapAi {
             }
             let images = self.images.entry(id).or_default();
             if !images.is_empty() {
-                ui.horizontal_wrapped(|ui| {
-                    for image in images.iter() {
-                        let size = image.preview.size_vec2();
-                        let response = ui.add(
-                            egui::Image::new((image.preview.id(), size * (48.0 / size.y)))
-                                .corner_radius(8)
-                                .sense(egui::Sense::click()),
-                        );
-                        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Xem ảnh đính kèm"));
-                        if response.on_hover_text("Xem ảnh đính kèm").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                            open_image = Some(image.path.clone());
-                        }
-                    }
-                });
+                egui::ScrollArea::vertical()
+                    .id_salt("draft-images")
+                    .max_height(120.0)
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            for image in images.iter() {
+                                let size = image.preview.size_vec2();
+                                let scale = (48.0 / size.y).min(120.0 / size.x);
+                                let response = ui.add(
+                                    egui::Image::new((image.preview.id(), size * scale))
+                                        .corner_radius(8)
+                                        .sense(egui::Sense::click()),
+                                );
+                                response.widget_info(|| {
+                                    egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Xem ảnh đính kèm")
+                                });
+                                if response
+                                    .on_hover_text("Xem ảnh đính kèm")
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    open_image = Some(image.path.clone());
+                                }
+                            }
+                        });
+                    });
             }
             let importing = self
                 .image_pending
@@ -4257,15 +4261,15 @@ mod queue_tests {
     fn sent_images_are_drawn_above_the_message_bubble() {
         let root = std::env::temp_dir().join(format!("mapai-sent-images-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
-        let images: Vec<_> = ["a.jpg", "b.jpg"].into_iter().map(|name| {
-            let path = root.join(name);
+        let images: Vec<_> = (0..15).map(|index| {
+            let path = root.join(format!("{index}.jpg"));
             image::RgbImage::from_pixel(4, 3, image::Rgb([40, 80, 100])).save(&path).unwrap();
             path
         }).collect();
         let ctx = egui::Context::default();
         design::configure(&ctx);
         let turn = Turn {
-            prompt: "Hai ảnh".into(), provider: Some(Provider::Codex), images,
+            prompt: "Mười lăm ảnh".into(), provider: Some(Provider::Codex), images,
             attachments: vec![], answer: String::new(), tools: vec![], changes: vec![], status: None,
         };
         let output = ctx.run(
@@ -4292,13 +4296,16 @@ mod queue_tests {
             .expect("sent bubble");
         let render = ctx.tessellate(output.shapes, output.pixels_per_point);
         let texture_ids: Vec<_> = turn.images.iter().map(|path| sent_image_preview(&ctx, path).unwrap().id()).collect();
+        let mut row_positions = Vec::new();
         for id in texture_ids {
             let mesh = render.iter().find_map(|entry| match &entry.primitive {
                 egui::epaint::Primitive::Mesh(mesh) if mesh.texture_id == id => Some(mesh),
                 _ => None,
             }).expect("drawn attachment");
             assert!(mesh.vertices.iter().all(|vertex| vertex.pos.y < bubble.top()));
+            row_positions.push(mesh.vertices[0].pos.y);
         }
+        assert!(row_positions.windows(2).any(|rows| rows[0] < rows[1]));
         for path in turn.images { std::fs::remove_file(path).unwrap(); }
         std::fs::remove_dir(root).unwrap();
     }
@@ -4333,6 +4340,20 @@ mod queue_tests {
             status: Some("Đang chạy".into()),
         });
         let field = egui::Id::new(("composer", id));
+        let images: Vec<_> = (0..7)
+            .map(|index| root.join(format!("{index}.jpg")))
+            .collect();
+        for path in &images {
+            let (sender, receiver) = mpsc::channel();
+            sender
+                .send(Ok(pasted_image::Captured {
+                    path: path.clone(),
+                    preview: egui::ColorImage::filled([1, 1], Color32::WHITE),
+                }))
+                .unwrap();
+            app.image_pending = Some((id, receiver));
+            app.poll(&ctx);
+        }
         for text in ["Second", "Third"] {
             app.drafts.insert(id, text.into());
             let _ = ctx.run(
@@ -4359,6 +4380,7 @@ mod queue_tests {
         assert_eq!(app.state.chats[0].turns.len(), 1);
         assert!(app.runners.contains_key(&id));
         let saved = store::initialize(&root).unwrap();
+        assert_eq!(saved.pending[&id][0].images, images);
         assert_eq!(
             saved.pending[&id]
                 .iter()
@@ -4425,12 +4447,17 @@ fn turn_view(
     let mut open_image = None;
     let width = ui.available_width();
     if !turn.images.is_empty() {
-        ui.allocate_ui_with_layout(
-            egui::vec2(width, 82.0),
-            Layout::right_to_left(Align::Center),
-            |ui| {
-                let max_width = ((width - 24.0) / turn.images.len() as f32).clamp(16.0, 132.0);
-                for path in turn.images.iter().rev() {
+        let spacing = ui.spacing().item_spacing.x;
+        let columns = (((width + spacing) / (96.0 + spacing)) as usize).clamp(1, turn.images.len());
+        let max_width = ((width + spacing) / columns as f32 - spacing).clamp(1.0, 132.0);
+        for row in turn.images.chunks(columns) {
+            let row_size = egui::vec2(width, 82.0);
+            if !ui.is_rect_visible(egui::Rect::from_min_size(ui.cursor().min, row_size)) {
+                ui.allocate_space(row_size);
+                continue;
+            }
+            ui.allocate_ui_with_layout(row_size, Layout::right_to_left(Align::Center), |ui| {
+                for path in row.iter().rev() {
                     if let Some(preview) = sent_image_preview(ui.ctx(), path) {
                         let size = preview.size_vec2();
                         let scale = (max_width / size.x).min(82.0 / size.y);
@@ -4450,8 +4477,8 @@ fn turn_view(
                         ui.label(design::note("Ảnh không còn"));
                     }
                 }
-            },
-        );
+            });
+        }
         ui.add_space(6.0);
     }
     ui.with_layout(Layout::right_to_left(Align::Min), |ui| {

@@ -6,8 +6,6 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-pub const MAX_DRAFT_IMAGES: usize = 4;
-
 #[cfg(any(target_os = "macos", windows))]
 pub struct Clipboard;
 
