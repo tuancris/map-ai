@@ -98,9 +98,15 @@ enum SettingsSection {
 }
 
 enum CatalogState {
-    Loading(mpsc::Receiver<Result<Catalog, String>>),
+    Loading(mpsc::Receiver<CatalogLoad>),
     Ready(Catalog),
     Failed(String),
+}
+
+struct CatalogLoad {
+    catalog: Result<Catalog, String>,
+    update_error: Option<String>,
+    engine_changed: bool,
 }
 
 struct AuthJob {
@@ -367,7 +373,13 @@ impl MapAi {
         self.save();
     }
 
-    fn load_catalog(&mut self, ctx: &egui::Context, provider: Provider, profile: String) {
+    fn load_catalog(
+        &mut self,
+        ctx: &egui::Context,
+        provider: Provider,
+        profile: String,
+        refresh: bool,
+    ) {
         if !self.installed[provider as usize]
             || (self
                 .auth_job
@@ -382,7 +394,28 @@ impl MapAi {
         let root = self.root.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let _ = send.send(run::catalog(&root, provider, &profile).map_err(|e| e.to_string()));
+            let mut engine_changed = false;
+            let update_error = if refresh && engines::supported(provider) {
+                let previous = provider.find();
+                match engines::refresh(&root, provider) {
+                    Ok(()) => {
+                        engine_changed = previous != provider.find();
+                        None
+                    }
+                    Err(error) => Some(format!(
+                        "Chưa cập nhật được CLI {}. {error}",
+                        provider.label()
+                    )),
+                }
+            } else {
+                None
+            };
+            let catalog = run::catalog(&root, provider, &profile).map_err(|e| e.to_string());
+            let _ = send.send(CatalogLoad {
+                catalog,
+                update_error,
+                engine_changed,
+            });
             ctx.request_repaint();
         });
     }
@@ -538,7 +571,7 @@ impl MapAi {
             ),
         });
         if profile.is_empty() {
-            self.load_catalog(ctx, provider, String::new());
+            self.load_catalog(ctx, provider, String::new(), false);
         }
     }
 
@@ -566,7 +599,7 @@ impl MapAi {
         }
         self.save();
         if changed {
-            self.load_catalog(ctx, provider, profile);
+            self.load_catalog(ctx, provider, profile, false);
         }
     }
 
@@ -603,10 +636,21 @@ impl MapAi {
             }
         }
         let mut store_changed = false;
+        let mut refreshed = Vec::new();
         for ((provider, profile), state) in &mut self.catalogs {
             if let CatalogState::Loading(pending) = state {
                 match pending.try_recv() {
-                    Ok(Ok(catalog)) => {
+                    Ok(CatalogLoad {
+                        catalog: Ok(catalog),
+                        update_error,
+                        engine_changed,
+                    }) => {
+                        if engine_changed {
+                            refreshed.push((*provider, profile.clone()));
+                        }
+                        if let Some(error) = update_error {
+                            self.notice = Some(error);
+                        }
                         if let Some(email) = &catalog.email {
                             if self.state.remember_email(*provider, profile, email) {
                                 self.usage.forget(*provider, profile);
@@ -621,13 +665,30 @@ impl MapAi {
                         }
                         *state = CatalogState::Ready(catalog);
                     }
-                    Ok(Err(error)) => *state = CatalogState::Failed(error),
+                    Ok(CatalogLoad {
+                        catalog: Err(error),
+                        update_error,
+                        engine_changed,
+                    }) => {
+                        if engine_changed {
+                            refreshed.push((*provider, profile.clone()));
+                        }
+                        *state = CatalogState::Failed(match update_error {
+                            Some(update_error) => format!("{update_error}\n{error}"),
+                            None => error,
+                        });
+                    }
                     Err(mpsc::TryRecvError::Disconnected) => {
                         *state = CatalogState::Failed("CLI đã dừng.".into())
                     }
                     Err(mpsc::TryRecvError::Empty) => {}
                 }
             }
+        }
+        if !refreshed.is_empty() {
+            self.catalogs.retain(|key, _| {
+                refreshed.contains(key) || !refreshed.iter().any(|(provider, _)| *provider == key.0)
+            });
         }
         if store_changed {
             self.save();
@@ -672,12 +733,12 @@ impl MapAi {
                     }
                     let key = (provider, job.profile.clone());
                     if !matches!(self.catalogs.get(&key), Some(CatalogState::Loading(_))) {
-                        self.load_catalog(ctx, provider, job.profile);
+                        self.load_catalog(ctx, provider, job.profile, false);
                     }
                 }
                 Err(error) => {
                     self.auth_feedback = Some((design::Feedback::Error, error));
-                    self.load_catalog(ctx, job.provider, job.profile);
+                    self.load_catalog(ctx, job.provider, job.profile, false);
                 }
             }
         }
@@ -1832,7 +1893,7 @@ impl MapAi {
             .as_ref()
             .is_some_and(|job| job.provider == provider && job.profile == profile);
         if !self.catalogs.contains_key(&key) && !authenticating {
-            self.load_catalog(ctx, provider, key.1.clone());
+            self.load_catalog(ctx, provider, key.1.clone(), false);
         }
         let state = self.catalogs.get(&key);
         let mut choice = match state {
@@ -1966,7 +2027,7 @@ impl MapAi {
             }
         });
         if refresh {
-            self.load_catalog(ctx, provider, key.1.clone());
+            self.load_catalog(ctx, provider, key.1.clone(), true);
         }
         if choice != original {
             self.state.set_model(provider, key.1, choice);
@@ -3297,7 +3358,7 @@ impl MapAi {
                         .find(|&alias| !self.catalogs.contains_key(&(p, alias.to_owned())))
                         .map(str::to_owned);
                     if let Some(alias) = next {
-                        self.load_catalog(ctx, p, alias);
+                        self.load_catalog(ctx, p, alias, false);
                     }
                 }
 
