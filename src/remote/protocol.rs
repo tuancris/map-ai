@@ -37,6 +37,8 @@ pub enum Command {
     Image { chat: u64, turn: usize, index: usize },
     /// Removes a queued message that has not started yet.
     Unqueue { chat: u64, index: usize },
+    /// Interrupts the current turn and prioritizes a message from the displayed queue.
+    SendNow { chat: u64, index: usize, revision: String },
     /// Starts a chat with the agent, account and folder of `like`
     /// (or of the chat open on the desktop).
     NewChat {
@@ -324,6 +326,8 @@ pub struct ChatView<'a> {
     pub running: bool,
     pub blocked: bool,
     pub queued: Vec<&'a str>,
+    /// Present while an active turn can be interrupted for this queue.
+    pub send_now_revision: Option<String>,
     /// Index of `turns[0]` in the full history.
     pub first: usize,
     pub turns: Vec<TurnView<'a>>,

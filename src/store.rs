@@ -25,7 +25,7 @@ pub struct State {
     pub pending: HashMap<u64, VecDeque<PendingMessage>>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Hash, Serialize)]
 pub struct PendingMessage {
     pub prompt: String,
     pub attachments: Vec<PathBuf>,

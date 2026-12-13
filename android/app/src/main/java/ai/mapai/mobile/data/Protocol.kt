@@ -52,6 +52,7 @@ data class ChatView(
     val running: Boolean = false,
     val blocked: Boolean = false,
     val queued: List<String> = emptyList(),
+    @SerialName("send_now_revision") val sendNowRevision: String? = null,
     /** Index of `turns[0]` in the full history on the computer. */
     val first: Int = 0,
     val turns: List<Turn> = emptyList(),
@@ -237,6 +238,13 @@ object Commands {
 
     fun unqueue(chat: Long, index: Int) = buildJsonObject {
         put("type", "unqueue"); put("chat", chat); put("index", index)
+    }.toString()
+
+    fun sendNow(chat: Long, index: Int, revision: String) = buildJsonObject {
+        put("type", "send_now")
+        put("chat", chat)
+        put("index", index)
+        put("revision", revision)
     }.toString()
 
     /** [decision] is `allow`, `allow_reads` or `deny`. */

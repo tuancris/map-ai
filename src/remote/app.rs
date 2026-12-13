@@ -305,6 +305,7 @@ impl MapAi {
                     run.cancel();
                 }
             }
+            Command::SendNow { chat, index, revision } => self.remote_send_now(chat, index, &revision)?,
             Command::Unqueue { chat, index } => {
                 let queue = self.state.pending.get_mut(&chat).filter(|queue| index < queue.len());
                 let queue = queue.ok_or("Tin nhắn này đã được gửi hoặc đã bị bỏ.")?;
@@ -536,6 +537,25 @@ impl MapAi {
         self.state.chats.iter().find(|chat| chat.id == id)
     }
 
+    fn remote_send_now(&mut self, id: u64, index: usize, revision: &str) -> Result<(), String> {
+        let chat = self.find_chat(id).ok_or(NOT_FOUND)?;
+        if self.send_now_revision(chat).as_deref() != Some(revision)
+            || !self.state.pending.get(&id).is_some_and(|queue| index < queue.len())
+        {
+            return Err("Hàng đợi đã thay đổi hoặc lượt chạy đang dừng.".into());
+        }
+        self.send_queued_now(id, index);
+        Ok(())
+    }
+
+    fn send_now_revision(&self, chat: &store::Chat) -> Option<String> {
+        let queue = self.state.pending.get(&chat.id).filter(|queue| !queue.is_empty())?;
+        self.runners.get(&chat.id).filter(|run| !run.is_cancelling())?;
+        let mut hash = DefaultHasher::new();
+        (chat.id, chat.turns.len(), queue).hash(&mut hash);
+        Some(format!("{:016x}", hash.finish()))
+    }
+
     /// Changes here mean the phone must refresh the chat or its list row.
     /// Streaming text is excluded: it travels as separate deltas.
     fn fingerprint(&self, chat: &store::Chat) -> u64 {
@@ -545,6 +565,7 @@ impl MapAi {
         for message in self.state.pending.get(&chat.id).into_iter().flatten() {
             message.prompt.hash(&mut hash);
         }
+        self.send_now_revision(chat).hash(&mut hash);
         chat.turns.len().hash(&mut hash);
         if let Some(turn) = chat.turns.last() {
             (&turn.status, turn.changes.len()).hash(&mut hash);
@@ -596,6 +617,7 @@ impl MapAi {
                 .flatten()
                 .map(|message| message.prompt.as_str())
                 .collect(),
+            send_now_revision: self.send_now_revision(chat),
             first,
             turns: chat.turns[first..].iter().map(protocol::turn_view).collect(),
             settings,
@@ -608,6 +630,48 @@ impl MapAi {
 mod tests {
     use super::*;
     use crate::provider::{Catalog, Model};
+
+    #[test]
+    fn phone_prioritizes_the_displayed_message_once() {
+        let root = std::env::temp_dir().join(format!("mapai-phone-send-now-{}", std::process::id()));
+        let ctx = egui::Context::default();
+        let icon = egui::ColorImage::filled([1, 1], egui::Color32::WHITE);
+        let mut app = MapAi::new(&ctx, icon, root.clone());
+        let id = app.state.active.unwrap();
+        let (run, _events) = crate::run::Run::simulated();
+        app.runners.insert(id, run);
+        let pending = |prompt: &str| store::PendingMessage {
+            prompt: prompt.into(),
+            attachments: vec![],
+            images: vec![],
+            from_phone: true,
+        };
+        app.enqueue(&ctx, id, pending("first"));
+        let revision = |app: &MapAi| {
+            let chat = app.find_chat(id).unwrap();
+            let view = app.chat_view(chat, RECENT_TURNS, app.remote_chat_settings(chat));
+            let json = serde_json::from_str::<serde_json::Value>(&view).unwrap();
+            json["chat"]["send_now_revision"].as_str().map(str::to_owned)
+        };
+
+        let stale = revision(&app).unwrap();
+        app.enqueue(&ctx, id, pending("second"));
+        let current = revision(&app).unwrap();
+        assert!(app.remote_send_now(id, 0, &stale).is_err());
+        assert!(app.remote_send_now(id, 2, &current).is_err());
+        assert!(!app.runners[&id].is_cancelling());
+
+        app.remote_send_now(id, 1, &current).unwrap();
+        assert!(app.runners[&id].is_cancelling());
+        assert!(revision(&app).is_none());
+        assert!(app.remote_send_now(id, 1, &current).is_err());
+        let saved = store::initialize(&root).unwrap();
+        assert_eq!(saved.pending[&id][0].prompt, "second");
+        assert_eq!(saved.pending[&id][1].prompt, "first");
+        assert!(saved.pending[&id][0].from_phone);
+        drop(app);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn phone_changes_only_the_addressed_chat_and_uses_its_account_catalog() {

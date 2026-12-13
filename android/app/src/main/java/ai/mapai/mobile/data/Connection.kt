@@ -220,6 +220,8 @@ class Connection(
 
     fun unqueue(chat: Long, index: Int) = send(Commands.unqueue(chat, index))
 
+    fun sendNow(chat: Long, index: Int, revision: String) = send(Commands.sendNow(chat, index, revision))
+
     fun newChat(like: Long?) = send(Commands.newChat(like))
 
     /** Answers a question; it disappears once the computer confirms. */

@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.padding
@@ -89,6 +90,7 @@ fun ChatScreen(
     onSend: (text: String, images: List<Uri>, done: (sent: Boolean) -> Unit) -> Unit,
     onStop: () -> Unit,
     onUnqueue: (Int) -> Unit,
+    onSendNow: (Int, String) -> Unit,
     onLoadOlder: () -> Unit,
     configuringChat: Boolean,
     onChooseAccount: (ChatAccount) -> Unit,
@@ -142,7 +144,9 @@ fun ChatScreen(
                 }
             }
             Transcript(chat, running, images, onLoadOlder, Modifier.weight(1f))
-            chat?.queued?.takeIf { it.isNotEmpty() }?.let { Queue(it, onUnqueue) }
+            if (chat != null && chat.queued.isNotEmpty()) {
+                Queue(chat.queued, chat.sendNowRevision, phase == Phase.Online, onUnqueue, onSendNow)
+            }
             if (chat != null) {
                 val settings = chat.settings
                 if (settings != null) {
@@ -342,22 +346,36 @@ private fun Files(files: List<FileChange>) {
 }
 
 @Composable
-private fun Queue(queued: List<String>, onUnqueue: (Int) -> Unit) {
+private fun Queue(
+    queued: List<String>,
+    sendNowRevision: String?,
+    online: Boolean,
+    onUnqueue: (Int) -> Unit,
+    onSendNow: (Int, String) -> Unit,
+) {
     val p = MapAi.colors
     Column(Modifier.fillMaxWidth().background(p.side).padding(horizontal = 12.dp, vertical = 6.dp)) {
         Text("${queued.size} tin nhắn đang chờ", style = MaterialTheme.typography.labelMedium, color = p.faint)
-        queued.forEachIndexed { index, prompt ->
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    prompt,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = p.muted,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                IconButton(onClick = { onUnqueue(index) }, modifier = Modifier.size(32.dp)) {
-                    Icon(Icons.Filled.Close, "Bỏ tin này", tint = p.faint, modifier = Modifier.size(16.dp))
+        LazyColumn(Modifier.heightIn(max = 144.dp)) {
+            itemsIndexed(queued) { index, prompt ->
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        prompt,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = p.muted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (sendNowRevision != null) {
+                        TextButton(
+                            onClick = { onSendNow(index, sendNowRevision) },
+                            enabled = online,
+                        ) { Text("Gửi ngay") }
+                    }
+                    IconButton(onClick = { onUnqueue(index) }, modifier = Modifier.size(32.dp)) {
+                        Icon(Icons.Filled.Close, "Bỏ tin này", tint = p.faint, modifier = Modifier.size(16.dp))
+                    }
                 }
             }
         }

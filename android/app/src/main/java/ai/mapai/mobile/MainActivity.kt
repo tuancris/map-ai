@@ -186,6 +186,7 @@ private fun App(app: MapAiApp, images: ImageLoader, requestedChat: MutableStateF
                     },
                     onStop = { connection.stop(id) },
                     onUnqueue = { connection.unqueue(id, it) },
+                    onSendNow = { index, revision -> connection.sendNow(id, index, revision) },
                     onLoadOlder = connection::loadOlder,
                     configuringChat = chatConfiguration != null,
                     onChooseAccount = { connection.configureChat(id, Commands.chatChange("account", it)) },

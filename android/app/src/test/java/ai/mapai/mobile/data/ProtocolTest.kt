@@ -25,6 +25,7 @@ class ProtocolTest {
         ) as Incoming.Chat
         assertEquals(listOf("sau"), chat.chat.queued)
         assertNull(chat.chat.settings)
+        assertNull(chat.chat.sendNowRevision)
         assertEquals(Incoming.Delta(2, 0, "OK"), decode("""{"type":"delta","chat":2,"turn":0,"text":"OK"}"""))
         assertEquals(Incoming.Created(5), decode("""{"type":"created","chat":5}"""))
         assertEquals(Incoming.Status(2, 0, null), decode("""{"type":"status","chat":2,"turn":0,"text":null}"""))
@@ -94,6 +95,19 @@ class ProtocolTest {
         assertEquals("p10", merged.turns[10].prompt)
         assertEquals("new", merged.turns[11].answer)
         assertEquals(pushed, pushed.merge(loaded.copy(id = 1)))
+    }
+
+    @Test
+    fun sendNowUsesTheQueueRevisionFromTheDesktop() {
+        val chat = decode(
+            """{"type":"chat","chat":{"id":3,"title":"t","agent":"Codex","running":true,"queued":["a","b"],""" +
+                """"send_now_revision":"0000000012345678"}}""",
+        ) as Incoming.Chat
+        val revision = requireNotNull(chat.chat.sendNowRevision)
+        assertEquals(
+            """{"type":"send_now","chat":3,"index":1,"revision":"0000000012345678"}""",
+            Commands.sendNow(chat.chat.id, 1, revision),
+        )
     }
 
     @Test
