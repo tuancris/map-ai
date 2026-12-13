@@ -1,6 +1,7 @@
 package ai.mapai.mobile.data
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -23,9 +24,35 @@ class ProtocolTest {
                 """"status":"Đang chạy","images":0,"files":[]}]}}""",
         ) as Incoming.Chat
         assertEquals(listOf("sau"), chat.chat.queued)
+        assertNull(chat.chat.settings)
         assertEquals(Incoming.Delta(2, 0, "OK"), decode("""{"type":"delta","chat":2,"turn":0,"text":"OK"}"""))
         assertEquals(Incoming.Created(5), decode("""{"type":"created","chat":5}"""))
         assertEquals(Incoming.Status(2, 0, null), decode("""{"type":"status","chat":2,"turn":0,"text":null}"""))
+    }
+
+    @Test
+    fun chatConfigurationPreservesAccountAndModelIds() {
+        val chat = decode(
+            """
+            {"type":"chat","chat":{"id":2,"title":"t","agent":"Codex","settings":{
+              "account":{"agent":"Codex","provider":"Codex","profile":"work","label":"Work","signed_out":false},
+              "accounts":[],"model":"gpt-6.3-astra","default_model":"gpt-6.3-astra",
+              "models":[{"id":"gpt-6.3-astra","label":"GPT-6.3 Astra"}],"model_status":null,
+              "can_refresh":true,"editable":true,"loading":false
+            }}}
+            """.trimIndent(),
+        ) as Incoming.Chat
+        val settings = requireNotNull(chat.chat.settings)
+        assertEquals("GPT-6.3 Astra", settings.models?.single()?.label)
+        val modelChange = Commands.chatChange("model", settings.account, settings.model)
+        assertEquals(
+            """{"type":"configure_chat","chat":2,"request":7,"change":{"type":"model","provider":"Codex","profile":"work","model":"gpt-6.3-astra"}}""",
+            Commands.configureChat(2, 7, modelChange),
+        )
+        assertEquals(
+            Incoming.ChatConfigured(7),
+            decode("""{"type":"chat_configured","request":7,"error":null}"""),
+        )
     }
 
     @Test

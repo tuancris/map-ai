@@ -5,7 +5,7 @@
 //! produced on the UI thread and queued per client, so a client always sees
 //! them in the order the desktop applied the changes.
 
-use crate::store::{Chat, Turn};
+use crate::{provider::Provider, store::{Chat, Turn}};
 use serde::{Deserialize, Serialize};
 
 /// Bumped when a change would break older phone apps.
@@ -32,6 +32,7 @@ pub enum Command {
         images: Vec<String>,
     },
     Stop { chat: u64 },
+    ConfigureChat { chat: u64, request: u64, change: ChatChange },
     /// One picture attached to turn `turn` (index in the full history).
     Image { chat: u64, turn: usize, index: usize },
     /// Removes a queued message that has not started yet.
@@ -75,6 +76,14 @@ pub enum Command {
     Cancel { job: u64 },
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ChatChange {
+    Account { provider: Provider, profile: String },
+    Model { provider: Provider, profile: String, model: String },
+    RefreshModels { provider: Provider, profile: String },
+}
+
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Outgoing<'a> {
@@ -89,6 +98,10 @@ pub enum Outgoing<'a> {
     },
     Chat {
         chat: ChatView<'a>,
+    },
+    ChatConfigured {
+        request: u64,
+        error: Option<&'a str>,
     },
     Delta {
         chat: u64,
@@ -314,6 +327,35 @@ pub struct ChatView<'a> {
     /// Index of `turns[0]` in the full history.
     pub first: usize,
     pub turns: Vec<TurnView<'a>>,
+    pub settings: ChatSettings<'a>,
+}
+
+#[derive(Hash, Serialize)]
+pub struct ChatSettings<'a> {
+    pub account: AccountView<'a>,
+    pub accounts: Vec<AccountView<'a>>,
+    pub model: String,
+    pub default_model: &'a str,
+    pub models: Option<Vec<ModelView<'a>>>,
+    pub model_status: Option<&'static str>,
+    pub can_refresh: bool,
+    pub editable: bool,
+    pub loading: bool,
+}
+
+#[derive(Hash, Serialize)]
+pub struct AccountView<'a> {
+    pub provider: Provider,
+    pub agent: &'static str,
+    pub profile: &'a str,
+    pub label: String,
+    pub signed_out: bool,
+}
+
+#[derive(Hash, Serialize)]
+pub struct ModelView<'a> {
+    pub id: &'a str,
+    pub label: &'a str,
 }
 
 #[derive(Serialize)]

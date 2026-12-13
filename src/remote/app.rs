@@ -3,11 +3,11 @@
 //! dispatch and save logic as the desktop composer.
 
 use super::{
-    protocol::{self, ChatSummary, ChatView, Command, Outgoing},
+    protocol::{self, AccountView, ChatChange, ChatSettings, ChatSummary, ChatView, Command, ModelView, Outgoing},
     server::{ClientId, Inbound},
     Remote,
 };
-use crate::{provider::Update, run::Event, store, MapAi};
+use crate::{provider::{ModelChoice, Provider, Update}, run::Event, store, CatalogState, MapAi};
 use base64::Engine;
 use eframe::egui;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -116,9 +116,14 @@ impl MapAi {
             let Some(chat) = self.state.chats.iter().find(|chat| chat.id == id) else {
                 continue;
             };
-            let fingerprint = self.fingerprint(chat);
-            if self.remote.sent.insert(id, fingerprint) != Some(fingerprint) {
-                self.remote.hub.to_viewers(id, || self.chat_view(id, RECENT_TURNS).unwrap_or_default());
+            let settings = self.remote_chat_settings(chat);
+            let mut hash = DefaultHasher::new();
+            self.fingerprint(chat).hash(&mut hash);
+            settings.hash(&mut hash);
+            let fingerprint = hash.finish();
+            if self.remote.sent.get(&id) != Some(&fingerprint) {
+                self.remote.hub.to_viewers(id, || self.chat_view(chat, RECENT_TURNS, settings));
+                self.remote.sent.insert(id, fingerprint);
             }
         }
         let mut list = DefaultHasher::new();
@@ -148,14 +153,25 @@ impl MapAi {
         }
         match command {
             Command::Open { chat, turns } => {
-                let view = self.chat_view(chat, turns.unwrap_or(RECENT_TURNS).max(1)).ok_or(NOT_FOUND)?;
-                let fingerprint = self.find_chat(chat).map(|chat| self.fingerprint(chat)).ok_or(NOT_FOUND)?;
-                self.remote.sent.insert(chat, fingerprint);
+                let current = self.find_chat(chat).ok_or(NOT_FOUND)?;
+                let key = (current.provider, current.profile.clone());
+                if !self.catalogs.contains_key(&key) {
+                    self.load_catalog(ctx, key.0, key.1, false);
+                }
                 self.remote.hub.set_open(client, Some(chat));
-                self.remote.hub.send(client, view);
+                self.send_chat_view(client, chat, turns.unwrap_or(RECENT_TURNS).max(1));
             }
             Command::Close => self.remote.hub.set_open(client, None),
             Command::Send { chat, text, images } => self.remote_send(ctx, chat, text.trim(), &images)?,
+            Command::ConfigureChat { chat, request, change } => {
+                let result = self.configure_remote_chat(ctx, chat, change);
+                // The phone sees the applied selection before it can send another turn.
+                if result.is_ok() {
+                    self.send_chat_view(client, chat, RECENT_TURNS);
+                }
+                let reply = Outgoing::ChatConfigured { request, error: result.err() };
+                self.remote.hub.send(client, reply.to_json());
+            }
             Command::Image { chat, turn, index } => {
                 let path = self
                     .find_chat(chat)
@@ -321,6 +337,121 @@ impl MapAi {
         Ok(())
     }
 
+    fn configure_remote_chat(
+        &mut self,
+        ctx: &egui::Context,
+        id: u64,
+        change: ChatChange,
+    ) -> Result<(), &'static str> {
+        let chat = self.find_chat(id).ok_or(NOT_FOUND)?;
+        if !self.remote_chat_editable(id) {
+            return Err("Chỉ đổi tài khoản hoặc model khi chat không chạy và không có tin nhắn chờ.");
+        }
+        match change {
+            ChatChange::Account { provider, profile } => {
+                if !self.installed[provider as usize]
+                    || (!profile.is_empty() && !self.state.profiles.contains(&(provider, profile.clone())))
+                {
+                    return Err("Tài khoản này không có trên máy tính.");
+                }
+                if self.account_status(provider, &profile).0 == "Đã đăng xuất" {
+                    return Err("Hãy đăng nhập tài khoản này trên máy tính.");
+                }
+                self.state.prefer_profile(provider, &profile);
+                self.set_chat_account(ctx, id, provider, profile);
+                self.save();
+            }
+            ChatChange::Model { provider, profile, model } => {
+                let key = Self::remote_catalog_key(chat, provider, profile)?;
+                let Some(CatalogState::Ready(catalog)) = self.catalogs.get(&key) else {
+                    return Err("Danh sách model chưa sẵn sàng.");
+                };
+                if catalog.signed_in == Some(false) {
+                    return Err("Hãy đăng nhập tài khoản này trên máy tính.");
+                }
+                if !model.is_empty() && !catalog.models.iter().any(|entry| entry.id == model) {
+                    return Err("Model này không có trong danh sách của tài khoản.");
+                }
+                if self.state.model(provider, &key.1).model != model {
+                    self.state.set_model(provider, key.1, ModelChoice { model, effort: String::new() });
+                    self.save();
+                }
+            }
+            ChatChange::RefreshModels { provider, profile } => {
+                let key = Self::remote_catalog_key(chat, provider, profile)?;
+                if !self.remote_can_refresh(&key) {
+                    return Err("Máy tính chưa thể tải lại danh sách model.");
+                }
+                self.load_catalog(ctx, provider, key.1, true);
+            }
+        }
+        Ok(())
+    }
+
+    fn remote_catalog_key(
+        chat: &store::Chat,
+        provider: Provider,
+        profile: String,
+    ) -> Result<(Provider, String), &'static str> {
+        if chat.provider != provider || chat.profile != profile {
+            return Err("Tài khoản của chat vừa thay đổi. Hãy chọn lại.");
+        }
+        Ok((provider, profile))
+    }
+
+    fn remote_chat_editable(&self, id: u64) -> bool {
+        self.store_writable
+            && !self.runners.contains_key(&id)
+            && !self.state.pending.contains_key(&id)
+            && !self.deleting.as_ref().is_some_and(|(chat, _)| *chat == id)
+    }
+
+    fn remote_can_refresh(&self, key: &(Provider, String)) -> bool {
+        self.installed[key.0 as usize]
+            && !matches!(self.catalogs.get(key), Some(CatalogState::Loading(_)))
+            && !self.auth_job.as_ref().is_some_and(|job| job.provider == key.0 && job.profile == key.1)
+    }
+
+    fn remote_chat_settings<'a>(&'a self, chat: &'a store::Chat) -> ChatSettings<'a> {
+        let account = |provider: Provider, profile: &'a str| AccountView {
+            provider,
+            agent: provider.label(),
+            profile,
+            label: self.account_name(provider, profile),
+            signed_out: self.account_status(provider, profile).0 == "Đã đăng xuất",
+        };
+        let mut accounts = Vec::new();
+        for provider in Provider::ALL.into_iter().filter(|&provider| self.installed[provider as usize]) {
+            accounts.push(account(provider, ""));
+            accounts.extend(self.state.profiles.iter().filter_map(|(p, profile)| {
+                (*p == provider && !profile.is_empty()).then(|| account(provider, profile))
+            }));
+        }
+        let key = (chat.provider, chat.profile.clone());
+        let (catalog, model_status, loading) = match self.catalogs.get(&key) {
+            _ if !self.installed[chat.provider as usize] => (None, Some("Hãy cài agent này trên máy tính."), false),
+            Some(CatalogState::Ready(catalog)) if catalog.signed_in != Some(false) => (Some(catalog), None, false),
+            Some(CatalogState::Ready(_)) => (None, Some("Hãy đăng nhập tài khoản này trên máy tính."), false),
+            Some(CatalogState::Loading(_)) => (None, Some("Đang tải danh sách model…"), true),
+            Some(CatalogState::Failed(_)) => (None, Some("Chưa tải được danh sách model. Hãy thử tải lại."), false),
+            None => (None, Some("Chưa có danh sách model."), false),
+        };
+        ChatSettings {
+            account: account(chat.provider, &chat.profile),
+            accounts,
+            model: self.state.model(chat.provider, &chat.profile).model,
+            default_model: catalog.map_or("", |catalog| &catalog.default_model),
+            models: catalog.map(|catalog| catalog.models.iter().map(|model| ModelView {
+                id: &model.id,
+                label: &model.label,
+            }).collect()),
+            model_status,
+            can_refresh: self.remote_can_refresh(&key),
+            editable: self.remote_chat_editable(chat.id),
+            loading,
+        }
+    }
+
     fn stage_phone_job(&mut self, client: ClientId, command: Command) -> Result<(), String> {
         let runner = self.tools.as_ref().ok_or(NO_TOOLS)?.runner();
         let (job, kind, target, statement) = match &command {
@@ -441,8 +572,14 @@ impl MapAi {
         Outgoing::Chats { chats, notice: self.notice.as_deref() }.to_json()
     }
 
-    fn chat_view(&self, id: u64, count: usize) -> Option<String> {
-        let chat = self.find_chat(id)?;
+    fn send_chat_view(&self, client: ClientId, id: u64, count: usize) {
+        if let Some(chat) = self.find_chat(id) {
+            self.remote.hub.send(client, self.chat_view(chat, count, self.remote_chat_settings(chat)));
+        }
+    }
+
+    fn chat_view(&self, chat: &store::Chat, count: usize, settings: ChatSettings<'_>) -> String {
+        let id = chat.id;
         let first = chat.turns.len().saturating_sub(count);
         let view = ChatView {
             id,
@@ -461,8 +598,73 @@ impl MapAi {
                 .collect(),
             first,
             turns: chat.turns[first..].iter().map(protocol::turn_view).collect(),
+            settings,
         };
-        Some(Outgoing::Chat { chat: view }.to_json())
+        Outgoing::Chat { chat: view }.to_json()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider::{Catalog, Model};
+
+    #[test]
+    fn phone_changes_only_the_addressed_chat_and_uses_its_account_catalog() {
+        let root = std::env::temp_dir().join(format!("mapai-phone-settings-{}", std::process::id()));
+        let ctx = egui::Context::default();
+        let icon = egui::ColorImage::filled([1, 1], egui::Color32::WHITE);
+        let mut app = MapAi::new(&ctx, icon, root.clone());
+        let phone = app.state.active.unwrap();
+        app.state.chats.iter_mut().find(|chat| chat.id == phone).unwrap().renamed = true;
+        app.new_chat(Provider::Codex, String::new(), None);
+        let desktop = app.state.active.unwrap();
+        let key = (Provider::Codex, "phone-profile".to_owned());
+        app.installed[Provider::Codex as usize] = true;
+        app.state.profiles.push(key.clone());
+        let (_sender, pending) = std::sync::mpsc::channel();
+        app.catalogs.insert(key.clone(), CatalogState::Loading(pending));
+        app.configure_remote_chat(&ctx, phone, ChatChange::Account {
+            provider: key.0,
+            profile: key.1.clone(),
+        }).unwrap();
+        assert_eq!(app.state.active, Some(desktop));
+        assert!(app.find_chat(desktop).unwrap().profile.is_empty());
+        assert_eq!(app.find_chat(phone).unwrap().profile, key.1);
+        assert!(app.remote_chat_settings(app.find_chat(phone).unwrap()).loading);
+
+        app.catalogs.insert(key.clone(), CatalogState::Ready(Catalog {
+            signed_in: Some(true),
+            models: vec![Model {
+                id: "astra".into(),
+                label: "Astra".into(),
+                efforts: vec![],
+                default_effort: String::new(),
+            }],
+            ..Catalog::default()
+        }));
+        let model = |profile: &str, name: &str| ChatChange::Model {
+            provider: Provider::Codex,
+            profile: profile.into(),
+            model: name.into(),
+        };
+        assert!(app.configure_remote_chat(&ctx, phone, model("", "astra")).is_err());
+        assert!(app.configure_remote_chat(&ctx, phone, model(&key.1, "unknown")).is_err());
+        app.configure_remote_chat(&ctx, phone, model(&key.1, "astra")).unwrap();
+        let chat = app.find_chat(phone).unwrap();
+        let settings = app.remote_chat_settings(chat);
+        assert_eq!(settings.model, "astra");
+        assert_eq!(settings.models.unwrap()[0].label, "Astra");
+        assert_eq!(app.turn_model(chat).model, "astra");
+        assert_eq!(app.turn_model(app.find_chat(desktop).unwrap()), ModelChoice::default());
+
+        app.state.pending.insert(phone, Default::default());
+        assert!(app.configure_remote_chat(&ctx, phone, model(&key.1, "")).is_err());
+        app.state.pending.remove(&phone);
+        app.configure_remote_chat(&ctx, phone, model(&key.1, "")).unwrap();
+        assert_eq!(app.turn_model(app.find_chat(phone).unwrap()), ModelChoice::default());
+        drop(app);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
 

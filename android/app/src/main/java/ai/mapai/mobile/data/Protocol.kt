@@ -4,6 +4,7 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -54,7 +55,33 @@ data class ChatView(
     /** Index of `turns[0]` in the full history on the computer. */
     val first: Int = 0,
     val turns: List<Turn> = emptyList(),
+    val settings: ChatSettings? = null,
 )
+
+@Serializable
+data class ChatSettings(
+    val account: ChatAccount,
+    val accounts: List<ChatAccount>,
+    val model: String,
+    @SerialName("default_model") val defaultModel: String,
+    val models: List<ChatModel>?,
+    @SerialName("model_status") val modelStatus: String?,
+    @SerialName("can_refresh") val canRefresh: Boolean,
+    val editable: Boolean,
+    val loading: Boolean,
+)
+
+@Serializable
+data class ChatAccount(
+    val provider: String,
+    val agent: String,
+    val profile: String,
+    val label: String,
+    @SerialName("signed_out") val signedOut: Boolean,
+)
+
+@Serializable
+data class ChatModel(val id: String, val label: String)
 
 /** A saved-server command an agent wants to run; the user must allow it. */
 @Serializable
@@ -111,6 +138,9 @@ sealed interface Incoming {
 
     @Serializable @SerialName("chat")
     data class Chat(val chat: ChatView) : Incoming
+
+    @Serializable @SerialName("chat_configured")
+    data class ChatConfigured(val request: Long, val error: String? = null) : Incoming
 
     @Serializable @SerialName("delta")
     data class Delta(val chat: Long, val turn: Int, val text: String) : Incoming
@@ -184,6 +214,20 @@ object Commands {
         put("type", "send"); put("chat", chat); put("text", text)
         put("images", JsonArray(images.map(::JsonPrimitive)))
     }.toString()
+
+    fun configureChat(chat: Long, request: Long, change: JsonObject) = buildJsonObject {
+        put("type", "configure_chat")
+        put("chat", chat)
+        put("request", request)
+        put("change", change)
+    }.toString()
+
+    fun chatChange(type: String, account: ChatAccount, model: String? = null) = buildJsonObject {
+        put("type", type)
+        put("provider", account.provider)
+        put("profile", account.profile)
+        model?.let { put("model", it) }
+    }
 
     fun image(chat: Long, turn: Int, index: Int) = buildJsonObject {
         put("type", "image"); put("chat", chat); put("turn", turn); put("index", index)

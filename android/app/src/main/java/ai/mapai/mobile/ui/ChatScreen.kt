@@ -1,6 +1,7 @@
 package ai.mapai.mobile.ui
 
 import ai.mapai.mobile.data.ChatSummary
+import ai.mapai.mobile.data.ChatAccount
 import ai.mapai.mobile.data.ChatView
 import ai.mapai.mobile.data.FileChange
 import ai.mapai.mobile.data.Phase
@@ -89,6 +90,10 @@ fun ChatScreen(
     onStop: () -> Unit,
     onUnqueue: (Int) -> Unit,
     onLoadOlder: () -> Unit,
+    configuringChat: Boolean,
+    onChooseAccount: (ChatAccount) -> Unit,
+    onChooseModel: (ChatAccount, String) -> Unit,
+    onRefreshModels: (ChatAccount) -> Unit,
 ) {
     BackHandler(onBack = onBack)
     val p = MapAi.colors
@@ -138,9 +143,26 @@ fun ChatScreen(
             }
             Transcript(chat, running, images, onLoadOlder, Modifier.weight(1f))
             chat?.queued?.takeIf { it.isNotEmpty() }?.let { Queue(it, onUnqueue) }
+            if (chat != null) {
+                val settings = chat.settings
+                if (settings != null) {
+                    ChatOptions(
+                        chat.id, settings, phase == Phase.Online && !configuringChat,
+                        onChooseAccount, onChooseModel, onRefreshModels,
+                    )
+                } else if (phase == Phase.Online) {
+                    Text(
+                        "Cập nhật Map AI trên máy tính để chọn tài khoản và model.",
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = p.faint,
+                    )
+                }
+            }
             Composer(
                 key = chat?.id ?: summary?.id ?: 0L,
-                enabled = phase == Phase.Online && (chat != null || summary != null),
+                enabled = phase == Phase.Online && (chat != null || summary != null) &&
+                    !configuringChat && chat?.settings?.let { it.loading && it.model.isNotEmpty() } != true,
                 running = running,
                 images = images,
                 onSend = onSend,

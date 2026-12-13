@@ -583,23 +583,24 @@ impl MapAi {
         profile: String,
     ) {
         self.state.prefer_profile(provider, &profile);
-        let mut changed = false;
         if !self.runners.contains_key(&id)
             && !self.state.pending.contains_key(&id)
             && self.state.active == Some(id)
         {
-            if let Some(chat) = self.state.chats.iter_mut().find(|chat| chat.id == id) {
-                if chat.provider != provider || chat.profile != profile {
-                    chat.switch_agent(provider, profile.clone());
-                    self.state
-                        .set_model(provider, profile.clone(), ModelChoice::default());
-                    changed = true;
-                }
-            }
+            self.set_chat_account(ctx, id, provider, profile);
         }
         self.save();
-        if changed {
-            self.load_catalog(ctx, provider, profile, false);
+    }
+
+    fn set_chat_account(&mut self, ctx: &egui::Context, id: u64, provider: Provider, profile: String) {
+        if let Some(chat) = self.state.chats.iter_mut().find(|chat| chat.id == id) {
+            if chat.provider != provider || chat.profile != profile {
+                chat.switch_agent(provider, profile.clone());
+                self.state.set_model(provider, profile.clone(), ModelChoice::default());
+                if !matches!(self.catalogs.get(&(provider, profile.clone())), Some(CatalogState::Loading(_))) {
+                    self.load_catalog(ctx, provider, profile, false);
+                }
+            }
         }
     }
 

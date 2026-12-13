@@ -5,6 +5,7 @@ import ai.mapai.mobile.data.Phase
 import ai.mapai.mobile.service.RunWatchService
 import ai.mapai.mobile.ui.ChatListScreen
 import ai.mapai.mobile.ui.ChatScreen
+import ai.mapai.mobile.data.Commands
 import ai.mapai.mobile.ui.ImageLoader
 import ai.mapai.mobile.ui.MapAiTheme
 import ai.mapai.mobile.ui.PairScreen
@@ -88,6 +89,7 @@ private fun App(app: MapAiApp, images: ImageLoader, requestedChat: MutableStateF
     val chats by connection.chats.collectAsStateWithLifecycle()
     val notice by connection.notice.collectAsStateWithLifecycle()
     val open by connection.open.collectAsStateWithLifecycle()
+    val chatConfiguration by connection.chatConfiguration.collectAsStateWithLifecycle()
     val requested by requestedChat.collectAsStateWithLifecycle()
     val questions by connection.questions.collectAsStateWithLifecycle()
     val jobQuestion by connection.jobQuestion.collectAsStateWithLifecycle()
@@ -185,6 +187,12 @@ private fun App(app: MapAiApp, images: ImageLoader, requestedChat: MutableStateF
                     onStop = { connection.stop(id) },
                     onUnqueue = { connection.unqueue(id, it) },
                     onLoadOlder = connection::loadOlder,
+                    configuringChat = chatConfiguration != null,
+                    onChooseAccount = { connection.configureChat(id, Commands.chatChange("account", it)) },
+                    onChooseModel = { account, model ->
+                        connection.configureChat(id, Commands.chatChange("model", account, model))
+                    },
+                    onRefreshModels = { connection.configureChat(id, Commands.chatChange("refresh_models", it)) },
                 )
             }
         }

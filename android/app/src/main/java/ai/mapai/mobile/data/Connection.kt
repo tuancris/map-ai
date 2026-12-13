@@ -16,6 +16,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.JsonObject
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -59,6 +60,11 @@ class Connection(
 
     private val _open = MutableStateFlow<ChatView?>(null)
     val open: StateFlow<ChatView?> = _open.asStateFlow()
+
+    private val _chatConfiguration = MutableStateFlow<Long?>(null)
+    val chatConfiguration = _chatConfiguration.asStateFlow()
+    private var configurationTimeout: Job? = null
+    private var nextConfiguration = 0L
 
     /** Commands agents want to run on saved servers, oldest first. */
     private val _questions = MutableStateFlow<List<Question>>(emptyList())
@@ -173,8 +179,27 @@ class Connection(
         send(Commands.close(), quiet = true)
     }
 
-    fun sendMessage(chat: Long, text: String, images: List<String>): Boolean =
-        send(Commands.send(chat, text, images))
+    fun sendMessage(chat: Long, text: String, images: List<String>): Boolean {
+        val settings = _open.value?.takeIf { it.id == chat }?.settings
+        if (_chatConfiguration.value != null || settings?.let { it.loading && it.model.isNotEmpty() } == true) {
+            _errors.tryEmit("Hãy đợi máy tính tải xong lựa chọn tài khoản và model.")
+            return false
+        }
+        return send(Commands.send(chat, text, images))
+    }
+
+    fun configureChat(chat: Long, change: JsonObject) {
+        if (_chatConfiguration.value != null || _open.value?.takeIf { it.id == chat }?.settings == null) return
+        val request = ++nextConfiguration
+        if (!send(Commands.configureChat(chat, request, change))) return
+        _chatConfiguration.value = request
+        configurationTimeout = scope.launch {
+            delay(10_000)
+            _chatConfiguration.value = null
+            _errors.tryEmit("Máy tính chưa xác nhận thay đổi. Hãy kiểm tra lựa chọn hiện tại.")
+            if (viewing == chat) openChat(chat, viewingTurns)
+        }
+    }
 
     /**
      * Downloads picture [index] of turn [turn] as base64. Returns null when
@@ -236,11 +261,18 @@ class Connection(
     }
 
     private fun loseWorkspaceLink() {
+        finishChatConfiguration()
         if (_job.value != null) {
             _errors.tryEmit("Mất kết nối trước khi nhận kết quả. Hãy kiểm tra trạng thái lệnh trước khi chạy lại.")
         }
         finishJob()
         _workspaceVersion.value = 0
+    }
+
+    private fun finishChatConfiguration() {
+        configurationTimeout?.cancel()
+        configurationTimeout = null
+        _chatConfiguration.value = null
     }
 
     private fun clearWorkspace() {
@@ -313,6 +345,10 @@ class Connection(
             }
             is Incoming.Chat -> if (message.chat.id == viewing) {
                 _open.update { message.chat.merge(it) }
+            }
+            is Incoming.ChatConfigured -> if (_chatConfiguration.value == message.request) {
+                finishChatConfiguration()
+                message.error?.let { _errors.tryEmit(it) }
             }
             is Incoming.Image -> images.remove(ImageKey(message.chat, message.turn, message.index))
                 ?.complete(message.data)
