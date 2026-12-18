@@ -707,6 +707,12 @@ mod tests {
     }
 
     #[test]
+    fn clicking_bold_download_in_chat_returns_relative_path() {
+        let (clicked, _) = click_prose_link("**[?? T?i file guide.txt](./guide.txt)**");
+        assert_eq!(clicked.as_deref(), Some("./guide.txt"));
+    }
+
+    #[test]
     fn clicking_a_file_link_inside_prose_returns_its_path() {
         let (clicked, _) = click_prose_link("File [menu.xml](views/menu.xml).");
         assert_eq!(clicked.as_deref(), Some("views/menu.xml"));

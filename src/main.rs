@@ -5,6 +5,7 @@ mod design;
 mod diff_view;
 mod engines;
 mod file_diff;
+mod file_preview;
 mod free;
 #[cfg_attr(windows, path = "install_update_windows.rs")]
 mod install_update;
@@ -121,6 +122,7 @@ struct AuthJob {
 }
 
 struct DiffSelection {
+    preview: Option<file_preview::Preview>,
     chat: u64,
     turn: usize,
     file: PathBuf,
@@ -2148,7 +2150,7 @@ impl MapAi {
         }
     }
 
-    fn open_diff(&mut self, ctx: &egui::Context, chat: u64, turn: usize, target: &str) {
+    fn open_diff(&mut self, ctx: &egui::Context, chat: u64, turn: usize, target: &str, preview: bool) {
         let Some(file) = file_diff::reference(target) else {
             return;
         };
@@ -2165,9 +2167,24 @@ impl MapAi {
             current: None,
             current_path: None,
             loading: None,
+            preview: None,
             message: None,
         };
-        if file_diff::matching_file(&entry.changes, conversation.directory.as_deref(), target)
+        if preview {
+            // Never connect to a network share supplied by a Markdown link.
+            if selection.file.to_string_lossy().starts_with("//") {
+                return;
+            }
+            let path = if selection.file.is_absolute() {
+                selection.file.clone()
+            } else {
+                let root = conversation.directory.clone().unwrap_or_else(|| {
+                    self.root.join("chat-workspaces").join(chat.to_string())
+                });
+                root.join(&selection.file)
+            };
+            selection.preview = Some(file_preview::Preview::new(ctx, path));
+        } else if file_diff::matching_file(&entry.changes, conversation.directory.as_deref(), target)
             .is_none()
             && entry.status.as_deref() != Some("Đang chạy")
         {
@@ -2249,6 +2266,10 @@ impl MapAi {
                 bottom: 14,
             }))
             .show_inside(ui, |ui| {
+                if let Some(preview) = &mut selection.preview {
+                    close = preview.show(ui);
+                    return;
+                }
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     close = design::icon_button(ui, design::Icon::Close, "Đóng (Esc)", true)
@@ -2884,8 +2905,8 @@ impl MapAi {
         if let Some((panel, area)) = split {
             self.splitter(ui, panel, area);
         }
-        if let Some((turn, target)) = open_diff {
-            self.open_diff(ctx, id, turn, &target);
+        if let Some((turn, (target, preview))) = open_diff {
+            self.open_diff(ctx, id, turn, &target, preview);
             ctx.request_repaint();
         }
         if let Some((turn, path)) = open_image {
@@ -4123,7 +4144,7 @@ mod queue_tests {
         app.catalogs.insert((chat.provider, chat.profile.clone()), CatalogState::Failed("fixture".into()));
         app.selected_diff = Some(DiffSelection {
             chat: id, turn: 0, file: PathBuf::from("README.md"), current: None,
-            current_path: None, loading: None, message: None,
+            current_path: None, loading: None, preview: None, message: None,
         });
         let frame = |app: &mut MapAi, events| {
             let _ = ctx.run(RawInput {
@@ -4503,7 +4524,7 @@ fn turn_view(
     turn: &Turn,
     running: bool,
     project: Option<&std::path::Path>,
-) -> (Option<String>, Option<PathBuf>) {
+) -> (Option<(String, bool)>, Option<PathBuf>) {
     let palette = design::colors(ui.ctx());
     let mut open_diff = None;
     let mut open_image = None;
@@ -4584,10 +4605,8 @@ fn turn_view(
     if !turn.answer.is_empty() {
         open_diff = markdown::show(ui, &turn.answer, |target| {
             file_diff::matching_file(&turn.changes, project, target).is_some()
-                || (file_diff::is_local_reference(target)
-                    && (project.is_some()
-                        || file_diff::reference(target).is_some_and(|path| path.is_absolute())))
-        });
+                || file_diff::is_local_reference(target)
+        }).map(|target| (target, true));
     } else if running {
         design::typing(ui);
     }
@@ -4600,7 +4619,7 @@ fn turn_view(
                     .on_hover_text(path.as_ref())
                     .clicked()
                 {
-                    open_diff = Some(path.into_owned());
+                    open_diff = Some((path.into_owned(), false));
                 }
             }
         });
@@ -4633,7 +4652,7 @@ fn turn_view(
                                 .on_hover_text(detail)
                                 .clicked()
                             {
-                                open_diff = Some(detail.clone());
+                                open_diff = Some((detail.clone(), false));
                             }
                             continue;
                         }
