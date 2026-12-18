@@ -113,6 +113,7 @@ impl Preview {
                     let ctx = ui.ctx().clone();
                     let src = self.path.clone();
                     crate::run::save_path("Lưu tệp", &name, move |choice| {
+                        let (src, tx, ctx) = (src.clone(), tx.clone(), ctx.clone());
                         std::thread::spawn(move || {
                             let msg = match choice {
                                 Ok(Some(dst)) => match save(&src, &dst) {
