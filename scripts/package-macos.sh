@@ -33,10 +33,11 @@ cat > "$app/Contents/Info.plist" <<PLIST
 <key>CFBundleVersion</key><string>$build</string>
 <key>CFBundleShortVersionString</key><string>$version</string>
 <key>LSMinimumSystemVersion</key><string>12.0</string>
+<key>NSMicrophoneUsageDescription</key><string>Map AI dùng micrô khi bạn yêu cầu ghi âm hoặc quay màn hình có tiếng.</string>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PLIST
-codesign --force --sign - "$app"
+codesign --force --sign "${MAPAI_SIGN_IDENTITY:--}" "$app"
 codesign --verify --deep --strict "$app"
 touch "$app"
 background="$scratch/background.png"

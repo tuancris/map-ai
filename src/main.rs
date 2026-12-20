@@ -43,6 +43,25 @@ const MAX_QUEUED: usize = 20;
 const QUEUE_FULL: &str = "Đã có 20 tin nhắn đang chờ trong cuộc trò chuyện này.";
 const ATTACHMENTS_PROMPT: &str = "Xem các mục mình vừa đính kèm.";
 
+#[cfg(target_os = "macos")]
+fn mac_task_prompt(prompt: &str) -> String {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGPreflightScreenCaptureAccess() -> bool;
+    }
+    let mut result = format!("{prompt}\n\n[Map AI · macOS] Chỉ tìm tệp trong phạm vi công việc, tránh quét dữ liệu riêng của ứng dụng khác. Không tự mở Cài đặt hệ thống. Chỉ đề nghị cấp quyền khi xác nhận bị từ chối.");
+    let lower = prompt.to_lowercase();
+    if ["màn hình", "screen", "quay lại", "quay video", "ghi hình"].iter().any(|term| lower.contains(term)) {
+        // Preflight only. Never call the API that displays a permission prompt.
+        if unsafe { CGPreflightScreenCaptureAccess() } {
+            result.push_str(" macOS đã xác nhận Map AI có quyền quay màn hình. Không yêu cầu cấp lại. Ưu tiên /usr/sbin/screencapture và kiểm tra lỗi cụ thể của công cụ.");
+        } else {
+            result.push_str(" Chưa xác minh được quyền quay màn hình. Nếu cần quay, thử /usr/sbin/screencapture trước và kiểm tra lỗi cụ thể.");
+        }
+    }
+    result
+}
+
 fn main() -> eframe::Result {
     // Started by an agent CLI as its MCP server: no window, just stdio.
     if std::env::args().nth(1).as_deref() == Some(tools::PROXY_ARG) {
@@ -1016,6 +1035,10 @@ impl MapAi {
             return false;
         }
         let private_claude = chat.provider == Provider::Claude;
+        #[cfg(target_os = "macos")]
+        let mac_prompt = mac_task_prompt(prompt);
+        #[cfg(target_os = "macos")]
+        let prompt = mac_prompt.as_str();
         let fallback_prompt = store::with_recent_history(chat, prompt, paths);
         let agent_prompt = if private_claude || chat.provider == Provider::Codex || chat.remote.is_none() {
             fallback_prompt.clone()
@@ -4619,7 +4642,8 @@ fn turn_view(
                     .on_hover_text(path.as_ref())
                     .clicked()
                 {
-                    open_diff = Some((path.into_owned(), false));
+                    let media = file_preview::is_media(&file.path);
+                    open_diff = Some((path.into_owned(), media));
                 }
             }
         });

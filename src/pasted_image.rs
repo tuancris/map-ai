@@ -265,7 +265,7 @@ impl Preview {
     }
 }
 
-fn load_preview(path: &Path) -> io::Result<egui::ColorImage> {
+pub(crate) fn load_preview(path: &Path) -> io::Result<egui::ColorImage> {
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(4096);
     limits.max_image_height = Some(4096);

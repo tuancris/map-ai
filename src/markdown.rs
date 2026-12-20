@@ -195,8 +195,14 @@ fn is_web_url(target: &str) -> bool {
         return false;
     };
     (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
-        && !address.split(['/', '?', '#']).next().unwrap_or("").is_empty()
-        && !target.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+        && !address
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or("")
+            .is_empty()
+        && !target
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
 }
 
 /// Builds a layout job with inline styles.
@@ -264,11 +270,16 @@ fn inline(
                 continue;
             }
         }
+        if rest.starts_with("![") && rest[2..].contains("](") {
+            rest = &rest[1..];
+            continue;
+        }
         if c == '[' {
             if let Some(close) = rest.find("](") {
                 if let Some((target, after)) = link_destination(&rest[close + 2..]) {
                     push(job, &mut plain, emphasis);
                     let label = rest[1..close].trim_matches('\x60');
+                    let label = if label.is_empty() { target } else { label };
                     if is_web_url(target) || is_file(target) {
                         let start = job.text.chars().count();
                         links.push((start..start + label.chars().count(), target.to_owned()));
@@ -286,30 +297,58 @@ fn inline(
     links
 }
 
+// egui clears a multi-label selection if either endpoint skips a frame.
+// Submit clipped labels too so Ctrl/Cmd+C includes the entire range.
+fn selectable(
+    ui: &mut Ui,
+    label: egui::Label,
+) -> (egui::Pos2, std::sync::Arc<egui::Galley>, egui::Response) {
+    let (pos, galley, response) = label.selectable(true).layout_in_ui(ui);
+    egui::text_selection::LabelSelectionState::label_text_selection(
+        ui,
+        &response,
+        pos,
+        galley.clone(),
+        ui.visuals().text_color(),
+        Stroke::NONE,
+    );
+    (pos, galley, response)
+}
+
 fn label(
     ui: &mut Ui,
     mut job: LayoutJob,
     links: Vec<(std::ops::Range<usize>, String)>,
     clicked: &mut Option<String>,
 ) {
+    job.wrap.max_width = job
+        .wrap
+        .max_width
+        .min((ui.available_width() - 32.0).max(1.0));
+    let galley = ui.fonts(|fonts| fonts.layout_job(job));
+    let (pos, galley, response) = selectable(ui, egui::Label::new(galley));
+    let rect = egui::Rect::from_min_size(
+        egui::pos2(ui.max_rect().right() - 28.0, response.rect.top()),
+        egui::vec2(28.0, 24.0),
+    );
+    {
+        ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+            if design::icon_button(ui, design::Icon::Copy, "Sao chép đoạn này", true).clicked()
+            {
+                ui.ctx().copy_text(galley.text().to_owned());
+            }
+        });
+    }
     if links.is_empty() {
-        ui.add(egui::Label::new(job).wrap().selectable(true));
         return;
     }
-    job.wrap.max_width = job.wrap.max_width.min(ui.available_width());
-    let galley = ui.fonts(|fonts| fonts.layout_job(job));
-    let response = ui.add(
-        egui::Label::new(galley.clone())
-            .selectable(true)
-            .sense(egui::Sense::click()),
-    );
     let Some(pointer) = response
         .interact_pointer_pos()
         .or_else(|| response.hover_pos())
     else {
         return;
     };
-    let offset = pointer - response.rect.min;
+    let offset = pointer - pos;
     let mut start = 0;
     for row in &galley.rows {
         if row.rect().contains(offset.to_pos2()) {
@@ -578,7 +617,8 @@ fn code_block(ui: &mut Ui, lang: &str, body: &str) {
                     egui::ScrollArea::horizontal()
                         .id_salt("code")
                         .show(ui, |ui| {
-                            ui.add(
+                            selectable(
+                                ui,
                                 egui::Label::new(
                                     egui::RichText::new(body)
                                         .monospace()
@@ -680,11 +720,7 @@ mod tests {
                         let galley = ui.fonts(|fonts| fonts.layout_job(job));
                         point = ui.cursor().min
                             + galley.rows[0].glyphs[6].logical_rect().center().to_vec2();
-                        clicked = show(
-                            ui,
-                            source,
-                            crate::file_diff::is_local_reference,
-                        );
+                        clicked = show(ui, source, crate::file_diff::is_local_reference);
                     });
                 },
             );
@@ -704,6 +740,66 @@ mod tests {
             ]);
         }
         (clicked, commands)
+    }
+
+    #[test]
+    fn selection_survives_scrolling_past_start() {
+        let ctx = egui::Context::default();
+        let source = (0..30)
+            .map(|i| format!("paragraph {i} end"))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let frame = |offset, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(420., 180.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        egui::ScrollArea::vertical()
+                            .vertical_scroll_offset(offset)
+                            .show(ui, |ui| {
+                                show(ui, &source, |_| false);
+                            });
+                    });
+                },
+            )
+        };
+        let start = egui::pos2(11., 18.);
+        let end = egui::pos2(100., 140.);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(0., vec![]);
+        frame(
+            0.,
+            vec![egui::Event::PointerMoved(start), button(start, true)],
+        );
+        frame(0., vec![egui::Event::PointerMoved(end)]);
+        for step in 1..=10 {
+            frame(step as f32 * 40., vec![egui::Event::PointerMoved(end)]);
+        }
+        frame(400., vec![button(end, false)]);
+        let output = frame(400., vec![egui::Event::Copy]);
+        assert!(output.platform_output.commands.iter().any(|cmd| matches!(cmd,egui::OutputCommand::CopyText(text) if text.contains("0 end") && text.contains("paragraph 9 end"))), "{:?}",output.platform_output.commands);
+    }
+
+    #[test]
+    fn media_links_with_empty_alt_are_clickable() {
+        for src in ["![](output.png)", "![Video demo](output.mp4)"] {
+            let (target, _) = click_prose_link(src);
+            assert!(crate::file_preview::is_media(std::path::Path::new(
+                &target.unwrap()
+            )));
+        }
     }
 
     #[test]
