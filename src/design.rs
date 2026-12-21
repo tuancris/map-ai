@@ -1232,7 +1232,14 @@ pub fn configure(ctx: &egui::Context) {
     let have_bold = add("ui-bold", bold.0, bold.1);
     let have_mono = add("mono", mono.0, mono.1)
         || crate::platform::mono_fallback().is_some_and(|path| add("mono", path, 0));
-    let fallback = fonts.families[&FontFamily::Proportional].clone();
+    // Text blocks and ordinary replies can contain Unicode tree diagrams.
+    // Keep the bundled monospace glyphs (Hack) behind the usual UI fonts.
+    let mut fallback = fonts.families[&FontFamily::Proportional].clone();
+    for name in &fonts.families[&FontFamily::Monospace] {
+        if !fallback.contains(name) {
+            fallback.push(name.clone());
+        }
+    }
     let chain = |first: Option<&str>| {
         let mut list: Vec<String> = first.map(str::to_owned).into_iter().collect();
         if have_regular {
@@ -1265,6 +1272,23 @@ pub fn configure(ctx: &egui::Context) {
             .push("ui".into());
     }
     ctx.set_fonts(fonts);
+}
+
+#[test]
+fn chat_fonts_support_tree_diagrams() {
+    let ctx = egui::Context::default();
+    configure(&ctx);
+    let _ = ctx.run(Default::default(), |ctx| {
+        for face in [
+            FontFamily::Proportional,
+            family("medium"),
+            family("bold"),
+            FontFamily::Monospace,
+        ] {
+            let id = egui::FontId::new(15.0, face);
+            assert!(ctx.fonts(|fonts| fonts.has_glyphs(&id, "?????????????")));
+        }
+    });
 }
 
 #[cfg(target_os = "macos")]
