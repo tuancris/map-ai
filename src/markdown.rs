@@ -654,6 +654,63 @@ mod tests {
     use super::*;
 
     #[test]
+    fn clicking_copy_only_copies_the_complete_draft() {
+        for (source, expected) in [
+            ("Normal progress update\n\nAnother update", None),
+            (
+                "```text\nFirst\n\nSecond\n```\nNotes",
+                Some("First\n\nSecond"),
+            ),
+            ("```rust\nlet n = 1;\n```", Some("let n = 1;")),
+        ] {
+            let ctx = egui::Context::default();
+            design::configure(&ctx);
+            let mut point = egui::Pos2::ZERO;
+            let mut commands = Vec::new();
+            let mut frame = |events| {
+                let output = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(400.0, 300.0),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            point = ui.max_rect().right_top() + egui::vec2(-19.0, 18.0);
+                            show(ui, source, |_| false);
+                        });
+                    },
+                );
+                commands.extend(output.platform_output.commands);
+                point
+            };
+            let pos = frame(Vec::new());
+            for pressed in [true, false] {
+                frame(vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]);
+            }
+            let copies: Vec<_> = commands
+                .iter()
+                .filter_map(|cmd| match cmd {
+                    egui::OutputCommand::CopyText(text) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(copies, expected.into_iter().collect::<Vec<_>>(), "{source}");
+        }
+    }
+
+    #[test]
     fn only_complete_drafts_have_copy_headers() {
         let source = "# Title\nIntro\n\n- One\n- Two\n\n```text\nFirst\n\nSecond\n```\nNotes\n```text\nOther\n```";
         let drafts: Vec<_> = blocks(source)
