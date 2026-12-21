@@ -1039,6 +1039,11 @@ impl MapAi {
         let mac_prompt = mac_task_prompt(prompt);
         #[cfg(target_os = "macos")]
         let prompt = mac_prompt.as_str();
+        // Keep formatting guidance out of stored user messages and chat history.
+        let formatted = format!(
+            "Formatting preference only when drafting ready-to-publish posts, captions, messages or emails: put each complete draft in its own fenced ```text block, preserving blank lines. Keep introductions and notes outside. Follow any user-specified format instead.\n\n{prompt}"
+        );
+        let prompt = formatted.as_str();
         let fallback_prompt = store::with_recent_history(chat, prompt, paths);
         let agent_prompt = if private_claude || chat.provider == Provider::Codex || chat.remote.is_none() {
             fallback_prompt.clone()

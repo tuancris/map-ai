@@ -8,7 +8,7 @@
 
 use crate::design::{self, Palette};
 use eframe::egui::{
-    self, text::LayoutJob, Align, Color32, FontId, Frame, Layout, Margin, Stroke, TextFormat, Ui,
+    self, Align, Color32, FontId, Frame, Layout, Margin, Stroke, TextFormat, Ui, text::LayoutJob,
 };
 
 const BODY: f32 = 15.0;
@@ -321,24 +321,9 @@ fn label(
     links: Vec<(std::ops::Range<usize>, String)>,
     clicked: &mut Option<String>,
 ) {
-    job.wrap.max_width = job
-        .wrap
-        .max_width
-        .min((ui.available_width() - 32.0).max(1.0));
+    job.wrap.max_width = job.wrap.max_width.min(ui.available_width());
     let galley = ui.fonts(|fonts| fonts.layout_job(job));
     let (pos, galley, response) = selectable(ui, egui::Label::new(galley));
-    let rect = egui::Rect::from_min_size(
-        egui::pos2(ui.max_rect().right() - 28.0, response.rect.top()),
-        egui::vec2(28.0, 24.0),
-    );
-    {
-        ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-            if design::icon_button(ui, design::Icon::Copy, "Sao chép đoạn này", true).clicked()
-            {
-                ui.ctx().copy_text(galley.text().to_owned());
-            }
-        });
-    }
     if links.is_empty() {
         return;
     }
@@ -563,6 +548,10 @@ fn table(
 }
 
 fn code_block(ui: &mut Ui, lang: &str, body: &str) {
+    let prose = matches!(
+        lang.to_ascii_lowercase().as_str(),
+        "text" | "plaintext" | "txt"
+    );
     let mut copy = false;
     let palette = design::colors(ui.ctx());
     let key = ui.id().with("code-copied");
@@ -585,7 +574,13 @@ fn code_block(ui: &mut Ui, lang: &str, body: &str) {
                 })
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(design::caption(if lang.is_empty() { "Mã" } else { lang }));
+                        ui.label(design::caption(if prose {
+                            "Văn bản"
+                        } else if lang.is_empty() {
+                            "Mã"
+                        } else {
+                            lang
+                        }));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             copy = design::icon_button(
                                 ui,
@@ -597,7 +592,11 @@ fn code_block(ui: &mut Ui, lang: &str, body: &str) {
                                 if copied {
                                     "Đã sao chép"
                                 } else {
-                                    "Sao chép mã"
+                                    if prose {
+                                        "Sao chép văn bản"
+                                    } else {
+                                        "Sao chép mã"
+                                    }
                                 },
                                 true,
                             )
@@ -614,6 +613,17 @@ fn code_block(ui: &mut Ui, lang: &str, body: &str) {
                     bottom: 12,
                 })
                 .show(ui, |ui| {
+                    if prose {
+                        selectable(
+                            ui,
+                            egui::Label::new(
+                                egui::RichText::new(body).size(BODY).color(palette.ink),
+                            )
+                            .wrap()
+                            .selectable(true),
+                        );
+                        return;
+                    }
                     egui::ScrollArea::horizontal()
                         .id_salt("code")
                         .show(ui, |ui| {
@@ -644,6 +654,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_complete_drafts_have_copy_headers() {
+        let source = "# Title\nIntro\n\n- One\n- Two\n\n```text\nFirst\n\nSecond\n```\nNotes\n```text\nOther\n```";
+        let drafts: Vec<_> = blocks(source)
+            .into_iter()
+            .filter_map(|block| match block {
+                Block::Code { lang: "text", body } => Some(body),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(drafts, ["First\n\nSecond", "Other"]);
+    }
+
+    #[test]
     fn inline_code_has_prose_metrics_and_file_links_keep_their_target() {
         let mut job = LayoutJob::default();
         let links = inline(
@@ -655,15 +678,17 @@ mod tests {
             false,
             &crate::file_diff::is_local_reference,
         );
-        assert!(job
-            .sections
-            .iter()
-            .all(|section| section.format.font_id == design::font(BODY)));
+        assert!(
+            job.sections
+                .iter()
+                .all(|section| section.format.font_id == design::font(BODY))
+        );
         assert_eq!(job.text, "Đổi noupdate=1 trong menu.xml.");
-        assert!(job
-            .sections
-            .iter()
-            .all(|section| section.format.background == Color32::TRANSPARENT));
+        assert!(
+            job.sections
+                .iter()
+                .all(|section| section.format.background == Color32::TRANSPARENT)
+        );
         let code_section = job
             .sections
             .iter()
@@ -826,7 +851,9 @@ mod tests {
 
     #[test]
     fn splits_common_agent_markdown() {
-        let parsed = blocks("# Tiêu đề\nĐoạn **đậm**\n\n- một\n  tiếp\n2. hai\n```rust\nfn x() {}\n```\n| a | b |\n|---|---|\n| 1 | 2 |");
+        let parsed = blocks(
+            "# Tiêu đề\nĐoạn **đậm**\n\n- một\n  tiếp\n2. hai\n```rust\nfn x() {}\n```\n| a | b |\n|---|---|\n| 1 | 2 |",
+        );
         assert!(matches!(parsed[0], Block::Heading(1, "Tiêu đề")));
         assert!(matches!(&parsed[1], Block::Paragraph(text) if text == "Đoạn **đậm**"));
         assert!(
