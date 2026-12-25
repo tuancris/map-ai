@@ -28,6 +28,7 @@ pub struct QueryTab {
     pub running: bool,
     pub started: Option<Instant>,
     pub outcome: Option<Outcome>,
+    export_plan: Option<dialogs::ExportPlan>,
     pub error: Option<String>,
     pub active_set: usize,
     pub messages: bool,
@@ -65,6 +66,7 @@ impl QueryTab {
             running: false,
             started: None,
             outcome: None,
+            export_plan: None,
             error: None,
             active_set: 0,
             messages: false,
@@ -81,6 +83,28 @@ impl QueryTab {
             result_dirty: false,
             restored: false,
         }
+    }
+}
+
+fn export_select(sql: &str, family: Family) -> Option<String> {
+    let mut parts = split::split(sql, family);
+    if parts.len() != 1 {
+        return None;
+    }
+    let text = parts.pop()?.text;
+    (matches!(split::keyword(&text).as_str(), "SELECT" | "WITH")
+        && crate::tools::sql_guard::read_only(&text, family)).then_some(text)
+}
+
+#[test]
+fn export_only_replays_one_read_only_select() {
+    let pg = Family::Postgres;
+    let sql = "SELECT * FROM products WHERE id > 2 ORDER BY id LIMIT 900";
+    assert_eq!(export_select(&format!("{sql};"), pg).as_deref(), Some(sql));
+    assert!(export_select("WITH x AS (SELECT 1) SELECT * FROM x", pg).is_some());
+    for unsafe_sql in ["SELECT 1; SELECT 2", "DELETE FROM t RETURNING *",
+        "WITH x AS (DELETE FROM t RETURNING *) SELECT * FROM x", "SELECT * INTO tmp FROM t"] {
+        assert!(export_select(unsafe_sql, pg).is_none());
     }
 }
 
@@ -153,6 +177,12 @@ pub fn execute(ws: &mut Workspace, tab_id: u64, sql: String, ssh: &mut ssh::Work
             query.started = Some(Instant::now());
             query.loading_more = false;
             let family = client.family();
+            // Bind the export to the executed selection and its original connection.
+            query.export_plan = export_select(&sql, family).map(|sql| dialogs::ExportPlan {
+                conn, db: db.clone(), sql, table: family.quote_ident("result"),
+                name: db.clone(), format: super::transfer::Format::Csv,
+                setup: search_path_sql(family, &query.schema),
+            });
             let search_path = query.search_path.take().and_then(|schema| search_path_sql(family, &schema));
             let (tx, ctx) = ws.send();
             ws.spawn(async move {
@@ -972,7 +1002,9 @@ fn query_view(ws: &mut Workspace, ui: &mut egui::Ui, ctx: &egui::Context, tab: &
     }
     if export {
         if let Some(set) = query.outcome.as_ref().and_then(|o| o.sets.get(query.active_set)) {
-            ws.dialog = Some(dialogs::Dialog::ExportRows { set: set.clone(), format: super::transfer::Format::Csv, name: tab.db.clone() });
+            let plan = query.export_plan.clone().filter(|_| !query.running && !query.restored
+                && query.outcome.as_ref().is_some_and(|o| o.sets.len() == 1));
+            ws.dialog = Some(dialogs::Dialog::ExportRows { plan, all: false, set: set.clone(), format: super::transfer::Format::Csv, name: tab.db.clone() });
         }
     }
     if let Some(schema) = change_schema {
@@ -1417,7 +1449,9 @@ fn job_view(ui: &mut egui::Ui, job: Arc<backup::Job>) {
                     backup::Stage::Cancelled => palette.faint,
                     _ => palette.muted,
                 };
-                ui.label(RichText::new(format!("{} · {:.0}s", stage.label(), elapsed)).size(12.5).color(color));
+                let rows = job.export_rows.load(Ordering::Relaxed);
+                let count = if rows > 0 { format!(" · {rows} dòng") } else { String::new() };
+                ui.label(RichText::new(format!("{}{count} · {:.0}s", stage.label(), elapsed)).size(12.5).color(color));
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if !stage.finished() {
@@ -1433,7 +1467,7 @@ fn job_view(ui: &mut egui::Ui, job: Arc<backup::Job>) {
             });
         });
         ui.add_space(16.0);
-        // Stage track.
+        // Export jobs do not go through backup and restore stages.
         let stages = [
             (backup::Stage::Dumping, "Sao lưu"),
             (backup::Stage::Creating, "Tạo DB"),
@@ -1452,6 +1486,7 @@ fn job_view(ui: &mut egui::Ui, job: Arc<backup::Job>) {
         let failed = matches!(stage, backup::Stage::Failed(_) | backup::Stage::Cancelled);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
+            if job.is_export { return; }
             for (s, label) in stages {
                 let n = order(&s);
                 let streaming = matches!(stage, backup::Stage::Streaming);

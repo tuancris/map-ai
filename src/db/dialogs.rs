@@ -51,6 +51,7 @@ impl ConnEditor {
 
 #[derive(Clone)]
 pub struct ExportPlan {
+    pub setup: Option<String>,
     pub conn: u64,
     pub db: String,
     pub sql: String,
@@ -129,7 +130,7 @@ pub enum Dialog {
     Confirm { title: String, body: String, button: String, typed: Option<(String, String)>, action: ConfirmAction },
     CreateDb { conn: u64, name: String },
     Export(ExportPlan),
-    ExportRows { set: ResultSet, format: Format, name: String },
+    ExportRows { plan: Option<ExportPlan>, all: bool, set: ResultSet, format: Format, name: String },
     Import(Box<ImportPlan>),
     Backup(Box<BackupDialog>),
     Restore(Box<RestoreDialog>),
@@ -508,7 +509,7 @@ pub fn show(ws: &mut Workspace, ctx: &egui::Context, ssh: &mut ssh::Workspace) {
         Dialog::Export(plan) => {
             let mut ok = false;
             let mut cancel = false;
-            let close = modal(ctx, "db-export", 420.0, |ui| {
+            let close = modal(ctx, "db-export", 500.0, |ui| {
                 ui.label(design::headline(format!("Xuất {}", plan.name), 18.0));
                 ui.add_space(10.0);
                 format_picker(ui, &mut plan.format);
@@ -520,18 +521,34 @@ pub fn show(ws: &mut Workspace, ctx: &egui::Context, ssh: &mut ssh::Workspace) {
             }
             !(ok || cancel || close)
         }
-        Dialog::ExportRows { set, format, name } => {
+        Dialog::ExportRows { plan, all, set, format, name } => {
             let mut ok = false;
             let mut cancel = false;
-            let close = modal(ctx, "db-export-rows", 420.0, |ui| {
-                ui.label(design::headline(format!("Xuất {} dòng", set.rows.len()), 18.0));
+            let close = modal(ctx, "db-export-rows", 500.0, |ui| {
+                ui.label(design::headline("Xuất kết quả", 18.0));
+                ui.add_space(8.0);
+                ui.radio_value(all, false, format!("Đã tải · {} dòng", set.rows.len()));
+                if plan.is_some() {
+                    ui.radio_value(all, true, "Toàn bộ kết quả SELECT");
+                    if *all {
+                        ui.label("Chạy lại câu SELECT trên kết nối mới, giữ nguyên bộ lọc và LIMIT. Dữ liệu có thể đã thay đổi.");
+                    }
+                } else {
+                    ui.label("Để xuất toàn bộ, hãy chạy riêng một câu SELECT chỉ đọc.");
+                }
                 ui.add_space(10.0);
                 format_picker(ui, format);
                 (ok, cancel) = buttons(ui, "Chọn nơi lưu…", true);
             });
             if ok {
                 let file = format!("{name}.{}", format.extension());
-                ws.pick(Pick::ExportRows(set.clone(), *format), Some(file), crate::run::Picker::File);
+                let pick = if let Some(mut source) = plan.take().filter(|_| *all) {
+                    source.format = *format;
+                    Pick::ExportTo(source)
+                } else {
+                    Pick::ExportRows(set.clone(), *format)
+                };
+                ws.pick(pick, Some(file), crate::run::Picker::File);
             }
             !(ok || cancel || close)
         }
@@ -1762,11 +1779,14 @@ pub fn picked(ws: &mut Workspace, pick: Pick, path: PathBuf, ssh: &mut ssh::Work
             }
         }
         Pick::ExportRows(set, format) => {
-            let result = std::fs::File::create(&path).map_err(|e| e.to_string()).and_then(|file| {
-                let mut writer = transfer::Writer::new(std::io::BufWriter::new(file), format, "result", Family::Postgres);
-                writer.write(&set.columns, &set.rows).map_err(|e| e.to_string())?;
-                writer.finish(&set.columns).map_err(|e| e.to_string())
-            });
+            let result = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(std::path::Path::new(".")))
+                .map_err(|e| e.to_string()).and_then(|mut tmp| {
+                    let mut writer = transfer::Writer::new(std::io::BufWriter::new(tmp.as_file_mut()), format, "result", Family::Postgres);
+                    writer.write(&set.columns, &set.rows).map_err(|e| e.to_string())?;
+                    let count = writer.finish(&set.columns).map_err(|e| e.to_string())?;
+                    tmp.persist(&path).map_err(|e| e.to_string())?;
+                    Ok(count)
+                });
             ws.notice = Some(match result {
                 Ok(rows) => (Feedback::Success, format!("Đã xuất {rows} dòng ra {}", path.display())),
                 Err(error) => (Feedback::Error, error),
@@ -1774,7 +1794,7 @@ pub fn picked(ws: &mut Workspace, pick: Pick, path: PathBuf, ssh: &mut ssh::Work
         }
         Pick::ExportTo(plan) => {
             let id = ws.next();
-            let job = backup::Job::new(id, format!("Xuất {}", plan.name), ws.ctx.clone());
+            let job = backup::Job::export(id, format!("Xuất {}", plan.name), ws.ctx.clone());
             ws.open_job(plan.conn, &plan.db, job.clone());
             *job.output.lock().unwrap() = Some(path.clone());
             match ws.spec(plan.conn, &plan.db, ssh) {
@@ -1782,19 +1802,31 @@ pub fn picked(ws: &mut Workspace, pick: Pick, path: PathBuf, ssh: &mut ssh::Work
                     job.set(backup::Stage::Working("Đang xuất"));
                     let result = async {
                         let client = spec.open().await?;
-                        let progress = transfer::Progress::default();
+                        if let Some(setup) = &plan.setup {
+                            client.run(setup, 1).await?;
+                        }
+                        let canceller = client.canceller();
+                        let progress = transfer::Progress {
+                            rows: job.export_rows.clone(),
+                            cancel: job.cancel.clone(),
+                            ..Default::default()
+                        };
                         let watcher = progress.clone();
                         let job_ref = job.clone();
                         let ticker = tokio::spawn(async move {
                             loop {
                                 tokio::time::sleep(Duration::from_millis(300)).await;
+                                if watcher.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                                    let _ = canceller.cancel().await;
+                                    break;
+                                }
                                 job_ref.bytes.store(watcher.bytes.load(std::sync::atomic::Ordering::Relaxed), std::sync::atomic::Ordering::Relaxed);
                                 job_ref.ctx.request_repaint();
                             }
                         });
                         let result = transfer::export(&client, &plan.sql, &path, plan.format, &plan.table, &progress).await;
                         ticker.abort();
-                        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                        let size = result.as_ref().ok().and_then(|_| std::fs::metadata(&path).ok()).map_or(0, |m| m.len());
                         job.bytes.store(size, std::sync::atomic::Ordering::Relaxed);
                         result.map(|rows| format!("Đã xuất {rows} dòng ra {}", path.display()))
                     }

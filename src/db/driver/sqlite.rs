@@ -591,6 +591,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn export_full_select_keeps_unicode_and_old_file_on_failure() {
+        use crate::db::{driver::Client, transfer::{export, Format, Progress}};
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("export.db");
+        let client = Client::Sqlite(Lite::connect(&endpoint(db.to_str().unwrap())).await.unwrap());
+        let sql = r#"WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<12006)
+            SELECT x AS id, 'Bồn INOX Sơn Hà & Đặng <Việt>' AS "Tên hàng", '00123', '=1+1', NULL
+            FROM n WHERE x%2=0 ORDER BY x DESC LIMIT 6001"#;
+        let path = dir.path().join("test.xlsx");
+        let p = Progress::default();
+        assert_eq!(export(&client, sql, &path, Format::Xlsx, "t", &p).await.unwrap(), 6001);
+        assert_eq!(p.rows.load(std::sync::atomic::Ordering::Relaxed), 6001);
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(bytes.starts_with(b"PK"));
+        if let Some(sample) = std::env::var_os("MAPAI_TEST_XLSX") {
+            std::fs::copy(&path, sample).unwrap();
+        }
+        assert!(export(&client, "SELECT * FROM absent", &path, Format::Csv, "t", &p).await.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        p.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(export(&client, sql, &path, Format::Xlsx, "t", &p).await.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+
+    #[tokio::test]
     async fn end_to_end() {
         let path = temp_path("e2e");
         let lite = Lite::connect(&endpoint(path.to_str().unwrap())).await.unwrap();

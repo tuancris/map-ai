@@ -1,4 +1,4 @@
-//! Export (CSV, TSV, JSON, SQL INSERT, Markdown) and CSV import.
+//! Export (XLSX, CSV, TSV, JSON, SQL INSERT, Markdown) and CSV import.
 //!
 //! Exports stream from the server in batches straight to a buffered file, so
 //! a million-row table never sits in memory; PostgreSQL CSV goes through
@@ -19,6 +19,7 @@ use std::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
+    Xlsx,
     Csv,
     Tsv,
     Json,
@@ -27,10 +28,11 @@ pub enum Format {
 }
 
 impl Format {
-    pub const ALL: [Format; 5] = [Format::Csv, Format::Tsv, Format::Json, Format::Insert, Format::Markdown];
+    pub const ALL: [Format; 6] = [Format::Xlsx, Format::Csv, Format::Tsv, Format::Json, Format::Insert, Format::Markdown];
 
     pub fn label(self) -> &'static str {
         match self {
+            Format::Xlsx => "XLSX",
             Format::Csv => "CSV",
             Format::Tsv => "TSV",
             Format::Json => "JSON",
@@ -41,6 +43,7 @@ impl Format {
 
     pub fn extension(self) -> &'static str {
         match self {
+            Format::Xlsx => "xlsx",
             Format::Csv => "csv",
             Format::Tsv => "tsv",
             Format::Json => "json",
@@ -115,6 +118,15 @@ pub fn rows_insert(table: &str, family: Family, columns: &[Column], rows: &[&Vec
         .join("\n")
 }
 
+// Excel rounds beyond 15 digits. Keep non-round-trippable values as text.
+fn excel_number(column: &Column, value: &str) -> Option<f64> {
+    if !column.numeric || value.bytes().filter(u8::is_ascii_digit).count() > 15 {
+        return None;
+    }
+    let n = value.parse::<f64>().ok()?;
+    (n.is_finite() && n.to_string() == value).then_some(n)
+}
+
 /// Writes rows in a format to any writer; used for in-memory results and streams.
 pub struct Writer<W: Write> {
     out: W,
@@ -123,9 +135,10 @@ pub struct Writer<W: Write> {
     family: Family,
     rows: u64,
     header_done: bool,
+    workbook: Option<Box<rust_xlsxwriter::Workbook>>,
 }
 
-impl<W: Write> Writer<W> {
+impl<W: Write + Send> Writer<W> {
     pub fn new(out: W, format: Format, table: &str, family: Family) -> Self {
         Self {
             out,
@@ -134,13 +147,27 @@ impl<W: Write> Writer<W> {
             family,
             rows: 0,
             header_done: false,
+            workbook: (format == Format::Xlsx).then(|| Box::new(rust_xlsxwriter::Workbook::new())),
         }
+    }
+
+    fn sheet(&mut self, columns: &[Column]) -> std::io::Result<()> {
+        let sheet = self.workbook.as_mut().unwrap().add_worksheet_with_constant_memory()
+            .map_err(std::io::Error::other)?;
+        sheet.set_freeze_panes(1, 0).map_err(std::io::Error::other)?;
+        let bold = rust_xlsxwriter::Format::new().set_bold();
+        for (i, col) in columns.iter().enumerate() {
+            sheet.set_column_width(i as u16, 22).map_err(std::io::Error::other)?;
+            sheet.write_string_with_format(0, i as u16, &col.name, &bold).map_err(std::io::Error::other)?;
+        }
+        Ok(())
     }
 
     pub fn write(&mut self, columns: &[Column], rows: &[Vec<Cell>]) -> std::io::Result<()> {
         if !self.header_done {
             self.header_done = true;
             match self.format {
+                Format::Xlsx => self.sheet(columns)?,
                 Format::Csv | Format::Tsv => {
                     let delimiter = if self.format == Format::Csv { ',' } else { '\t' };
                     let header: Vec<String> = columns.iter().map(|c| csv_field(&c.name, delimiter)).collect();
@@ -157,6 +184,27 @@ impl<W: Write> Writer<W> {
         }
         for row in rows {
             match self.format {
+                Format::Xlsx => {
+                    const DATA_ROWS: u64 = 1_048_575;
+                    let index = (self.rows % DATA_ROWS) as u32 + 1;
+                    if index == 1 && self.rows > 0 {
+                        self.sheet(columns)?;
+                    }
+                    let sheet = self.workbook.as_mut().unwrap().worksheets_mut().last_mut().unwrap();
+                    if row.iter().all(|v| v.as_deref().unwrap_or_default().is_empty()) {
+                        sheet.set_row_height(index, 16).map_err(std::io::Error::other)?;
+                    }
+                    for (i, cell) in row.iter().enumerate() {
+                        if let Some(value) = cell {
+                            if let Some(n) = excel_number(&columns[i], value) {
+                                sheet.write_number(index, i as u16, n).map_err(std::io::Error::other)?;
+                            } else {
+                                // Explicit strings preserve IDs, Unicode and literal formula-like text.
+                                sheet.write_string(index, i as u16, value).map_err(std::io::Error::other)?;
+                            }
+                        }
+                    }
+                }
                 Format::Csv | Format::Tsv => {
                     let delimiter = if self.format == Format::Csv { ',' } else { '\t' };
                     let line: Vec<String> = row.iter().map(|v| v.as_deref().map(|t| csv_field(t, delimiter)).unwrap_or_default()).collect();
@@ -194,6 +242,9 @@ impl<W: Write> Writer<W> {
         if self.format == Format::Json {
             writeln!(self.out, "\n]")?;
         }
+        if let Some(mut book) = self.workbook {
+            book.save_to_writer(&mut self.out).map_err(std::io::Error::other)?;
+        }
         self.out.flush()?;
         Ok(self.rows)
     }
@@ -226,6 +277,15 @@ pub async fn export(
     table: &str,
     progress: &Progress,
 ) -> Result<u64, String> {
+    progress.check()?;
+    let tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new("."))).map_err(|e| e.to_string())?;
+    let count = export_file(client, sql, tmp.path(), format, table, progress).await?;
+    progress.check()?;
+    tmp.persist(path).map_err(|e| e.to_string())?;
+    Ok(count)
+}
+
+async fn export_file(client: &Client, sql: &str, path: &Path, format: Format, table: &str, progress: &Progress) -> Result<u64, String> {
     // PostgreSQL CSV: COPY is several times faster than fetching rows.
     if format == Format::Csv {
         if let Client::Postgres(pg) = client {
@@ -237,7 +297,9 @@ pub async fn export(
                 while let Some(chunk) = stream.next().await {
                     progress.check()?;
                     let chunk = chunk.map_err(super::driver::tidy)?;
-                    lines += chunk.iter().filter(|b| **b == b'\n').count() as u64;
+                    // COPY OUT sends a single record per CopyData message, including
+                    // any embedded newlines in quoted fields.
+                    lines += 1;
                     progress.bytes.fetch_add(chunk.len() as u64, Ordering::Relaxed);
                     progress.rows.store(lines.saturating_sub(1), Ordering::Relaxed);
                     file.write_all(&chunk).map_err(|e| e.to_string())?;
@@ -436,6 +498,16 @@ mod tests {
                 numeric: *n == "id",
             })
             .collect()
+    }
+
+    #[test]
+    fn excel_keeps_codes_and_long_integers_as_text() {
+        let cols = columns(&["id", "code"]);
+        assert_eq!(excel_number(&cols[0], "42.25"), Some(42.25));
+        for value in ["012", "1234567890123456", "=1+1", "NaN"] {
+            assert_eq!(excel_number(&cols[0], value), None);
+        }
+        assert_eq!(excel_number(&cols[1], "42"), None);
     }
 
     #[test]

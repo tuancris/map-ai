@@ -1537,6 +1537,7 @@ impl Workspace {
                 self.dialog = Some(dialogs::Dialog::Export(dialogs::ExportPlan {
                     conn,
                     db,
+                    setup: None,
                     sql: format!("SELECT * FROM {table}"),
                     table,
                     name: object.name.clone(),

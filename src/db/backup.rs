@@ -422,10 +422,12 @@ pub struct Job {
     pub started: Instant,
     pub finished: Mutex<Option<Instant>>,
     pub bytes: AtomicU64,
+    pub is_export: bool,
+    pub export_rows: Arc<AtomicU64>,
     /// Restore progress in thousandths (0–1000).
     pub permille: AtomicU64,
     pub log: Mutex<Vec<String>>,
-    pub cancel: AtomicBool,
+    pub cancel: Arc<AtomicBool>,
     pub output: Mutex<Option<PathBuf>>,
     pub summary: Mutex<String>,
     pub ctx: eframe::egui::Context,
@@ -433,16 +435,26 @@ pub struct Job {
 
 impl Job {
     pub fn new(id: u64, title: String, ctx: eframe::egui::Context) -> Arc<Self> {
+        Self::create(id, title, ctx, false)
+    }
+
+    pub fn export(id: u64, title: String, ctx: eframe::egui::Context) -> Arc<Self> {
+        Self::create(id, title, ctx, true)
+    }
+
+    fn create(id: u64, title: String, ctx: eframe::egui::Context, is_export: bool) -> Arc<Self> {
         Arc::new(Self {
             id,
+            is_export,
             title,
             stage: Mutex::new(Stage::Preparing),
             started: Instant::now(),
             finished: Mutex::new(None),
             bytes: AtomicU64::new(0),
+            export_rows: Arc::default(),
             permille: AtomicU64::new(0),
             log: Mutex::new(Vec::new()),
-            cancel: AtomicBool::new(false),
+            cancel: Arc::default(),
             output: Mutex::new(None),
             summary: Mutex::new(String::new()),
             ctx,
