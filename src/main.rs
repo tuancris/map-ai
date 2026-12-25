@@ -164,17 +164,73 @@ struct PendingRevert {
     deletes_file: bool,
 }
 
-/// Which workspace fills the window: agent chats or the SSH screen.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// Which workspace fills the window: agent chats, database or SSH.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Mode {
     Chat,
     Db,
     Ssh,
 }
 
+impl Mode {
+    fn label(self) -> &'static str {
+        match self {
+            Mode::Chat => "Trò chuyện",
+            Mode::Db => "Database",
+            Mode::Ssh => "SSH",
+        }
+    }
+}
+
+struct SecondaryWindow {
+    id: u64,
+    mode: Mode,
+    active_chat: Option<u64>,
+    show_turns: usize,
+    selected_diff: Option<DiffSelection>,
+    diff_ratio: f32,
+}
+
+impl SecondaryWindow {
+    fn viewport_id(&self) -> egui::ViewportId {
+        egui::ViewportId::from_hash_of(("mapai-window", self.id))
+    }
+}
+
+enum WindowAction {
+    OpenSmart,
+    Open { mode: Mode, chat: Option<u64> },
+    Focus(egui::ViewportId),
+    SwapMode { requester: egui::ViewportId, mode: Mode },
+}
+
+fn scoped_id(ctx: &egui::Context, base: impl std::hash::Hash) -> egui::Id {
+    let vp = ctx.viewport_id();
+    if vp == egui::ViewportId::ROOT {
+        egui::Id::new(base)
+    } else {
+        egui::Id::new((vp, base))
+    }
+}
+
 struct MapAi {
     root: PathBuf,
     mode: Mode,
+    /// Additional OS windows sharing the same state, chats, DB, SSH and MCP hub.
+    windows: Vec<SecondaryWindow>,
+    next_window_id: u64,
+    window_icon: Arc<egui::IconData>,
+    /// Root window state stashed while a secondary viewport is rendering.
+    root_stashed: Option<(Mode, Option<u64>)>,
+    /// Viewport currently being rendered (Some for a secondary window, None for root).
+    rendering_vp: Option<egui::ViewportId>,
+    /// Which viewport displays global modals (settings, accounts, rename, delete, etc.).
+    modal_owner: egui::ViewportId,
+    /// Most recently focused viewport (for background notifications / tool approvals).
+    last_focused: egui::ViewportId,
+    /// Last title sent to the root OS window.
+    last_root_title: String,
+    pending_window_actions: Vec<WindowAction>,
     /// Created the first time the SSH screen opens, then kept so sessions
     /// stay connected while the user switches back to chat.
     ssh: Option<ssh::Workspace>,
@@ -249,9 +305,23 @@ impl MapAi {
                 }
             }
         }
+        let window_icon = Arc::new(egui::IconData {
+            rgba: icon.pixels.iter().flat_map(|c| c.to_array()).collect(),
+            width: icon.width() as u32,
+            height: icon.height() as u32,
+        });
         let mut app = Self {
             root,
             mode: Mode::Chat,
+            windows: Vec::new(),
+            next_window_id: 1,
+            window_icon,
+            root_stashed: None,
+            rendering_vp: None,
+            modal_owner: egui::ViewportId::ROOT,
+            last_focused: egui::ViewportId::ROOT,
+            last_root_title: "Map AI".into(),
+            pending_window_actions: Vec::new(),
             ssh: None,
             db: None,
             icon: ctx.load_texture("map-ai", icon, egui::TextureOptions::LINEAR),
@@ -895,7 +965,8 @@ impl MapAi {
             let (provider, profile) = (chat.provider, chat.profile.clone());
             self.new_chat(provider, profile, None);
             if let Some(active) = self.state.active {
-                ctx.memory_mut(|memory| memory.request_focus(egui::Id::new(("composer", active))));
+                let composer = scoped_id(ctx, ("composer", active));
+                ctx.memory_mut(|memory| memory.request_focus(composer));
             }
         }
     }
@@ -1060,6 +1131,7 @@ impl MapAi {
         if chat.provider.find().is_none() {
             self.account_provider = chat.provider;
             self.account_panel = true;
+            self.modal_owner = self.window_showing_chat(id).unwrap_or(self.last_focused);
             return false;
         }
         if self
@@ -1076,6 +1148,7 @@ impl MapAi {
         ) {
             self.account_provider = chat.provider;
             self.account_panel = true;
+            self.modal_owner = self.window_showing_chat(id).unwrap_or(self.last_focused);
             self.auth_feedback = Some((
                 design::Feedback::Info,
                 "Đăng nhập hồ sơ này để gửi tin.".into(),
@@ -1265,6 +1338,20 @@ impl MapAi {
                 self.show_turns = 40;
                 if self.active().is_none() {
                     self.new_chat(provider.unwrap_or_default(), String::new(), None);
+                }
+                let fallback = self.state.active;
+                for win in &mut self.windows {
+                    if win.active_chat == Some(id) {
+                        win.active_chat = fallback;
+                        win.show_turns = 40;
+                    }
+                    if win
+                        .selected_diff
+                        .as_ref()
+                        .is_some_and(|selection| selection.chat == id)
+                    {
+                        win.selected_diff = None;
+                    }
                 }
                 self.notice = Some(
                     if codex_deleted {
@@ -1554,22 +1641,247 @@ impl MapAi {
         self.settings_section = (!close && !dialog.should_close()).then_some(section);
     }
 
-    fn switch_to_ssh(&mut self) {
+    fn ensure_ssh(&mut self) {
         if self.ssh.is_none() {
             self.ssh = Some(ssh::Workspace::new(&self.root));
         }
+    }
+
+    fn switch_to_ssh(&mut self) {
+        self.ensure_ssh();
         self.mode = Mode::Ssh;
     }
 
     /// The database screen also needs the SSH hosts (tunnels share them).
-    fn switch_to_db(&mut self, ctx: &egui::Context) {
-        if self.ssh.is_none() {
-            self.ssh = Some(ssh::Workspace::new(&self.root));
-        }
+    fn ensure_db(&mut self, ctx: &egui::Context) {
+        self.ensure_ssh();
         if self.db.is_none() {
             self.db = Some(db::Workspace::new(&self.root, ctx));
         }
+    }
+
+    fn switch_to_db(&mut self, ctx: &egui::Context) {
+        self.ensure_db(ctx);
         self.mode = Mode::Db;
+    }
+
+    /// All currently open windows as `(viewport_id, mode, active_chat)`.
+    fn all_windows(&self) -> Vec<(egui::ViewportId, Mode, Option<u64>)> {
+        let mut list = Vec::with_capacity(self.windows.len() + 2);
+        if let Some((root_mode, root_chat)) = self.root_stashed {
+            list.push((egui::ViewportId::ROOT, root_mode, root_chat));
+            if let Some(vp) = self.rendering_vp {
+                list.push((vp, self.mode, self.state.active));
+            }
+        } else {
+            list.push((egui::ViewportId::ROOT, self.mode, self.state.active));
+        }
+        for win in &self.windows {
+            list.push((win.viewport_id(), win.mode, win.active_chat));
+        }
+        list
+    }
+
+    fn is_mode_open(&self, mode: Mode) -> bool {
+        self.all_windows().iter().any(|(_, m, _)| *m == mode)
+    }
+
+    fn count_mode(&self, mode: Mode) -> usize {
+        self.all_windows().iter().filter(|(_, m, _)| *m == mode).count()
+    }
+
+    fn window_with_mode(&self, mode: Mode) -> Option<egui::ViewportId> {
+        self.all_windows()
+            .into_iter()
+            .find(|(_, m, _)| *m == mode)
+            .map(|(vp, _, _)| vp)
+    }
+
+    fn other_window_with_mode(&self, current: egui::ViewportId, mode: Mode) -> Option<egui::ViewportId> {
+        self.all_windows()
+            .into_iter()
+            .find(|(vp, m, _)| *vp != current && *m == mode)
+            .map(|(vp, _, _)| vp)
+    }
+
+    fn window_showing_chat(&self, chat_id: u64) -> Option<egui::ViewportId> {
+        self.all_windows()
+            .into_iter()
+            .find(|(_, m, active)| *m == Mode::Chat && *active == Some(chat_id))
+            .map(|(vp, _, _)| vp)
+    }
+
+    fn viewport_open(&self, target: egui::ViewportId) -> bool {
+        self.all_windows().iter().any(|(vp, _, _)| *vp == target)
+    }
+
+    fn next_new_window_mode(&self) -> Mode {
+        if !self.is_mode_open(Mode::Db) {
+            Mode::Db
+        } else if !self.is_mode_open(Mode::Ssh) {
+            Mode::Ssh
+        } else {
+            Mode::Chat
+        }
+    }
+
+    fn window_title(&self, mode: Mode, active_chat: Option<u64>) -> String {
+        match mode {
+            Mode::Db => "Map AI · Database".into(),
+            Mode::Ssh => "Map AI · SSH".into(),
+            Mode::Chat => {
+                if self.count_mode(Mode::Chat) > 1 {
+                    if let Some(title) = active_chat
+                        .and_then(|id| self.state.chats.iter().find(|c| c.id == id))
+                        .map(|c| c.title.as_str())
+                        .filter(|t| !t.is_empty())
+                    {
+                        return format!("Map AI · {title}");
+                    }
+                }
+                "Map AI".into()
+            }
+        }
+    }
+
+    fn open_window(&mut self, mode: Mode, chat: Option<u64>, ctx: &egui::Context) -> egui::ViewportId {
+        // Database and SSH each hold one shared workspace, so focus the window
+        // already showing it instead of duplicating it.
+        if matches!(mode, Mode::Db | Mode::Ssh) {
+            if let Some(existing) = self.window_with_mode(mode) {
+                ctx.send_viewport_cmd_to(existing, egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd_to(existing, egui::ViewportCommand::Focus);
+                return existing;
+            }
+        }
+        match mode {
+            Mode::Db => self.ensure_db(ctx),
+            Mode::Ssh => self.ensure_ssh(),
+            Mode::Chat => {}
+        }
+        let id = self.next_window_id;
+        self.next_window_id += 1;
+        let win = SecondaryWindow {
+            id,
+            mode,
+            active_chat: chat.or(self.state.active),
+            show_turns: 40,
+            selected_diff: None,
+            diff_ratio: 0.5,
+        };
+        let vp = win.viewport_id();
+        self.windows.push(win);
+        ctx.request_repaint();
+        vp
+    }
+
+    fn swap_window_mode(&mut self, requester: egui::ViewportId, mode: Mode, ctx: &egui::Context) {
+        let holder = self.other_window_with_mode(requester, mode);
+        let current_mode = if requester == egui::ViewportId::ROOT {
+            self.mode
+        } else if let Some(win) = self.windows.iter().find(|w| w.viewport_id() == requester) {
+            win.mode
+        } else {
+            return;
+        };
+        match mode {
+            Mode::Db => self.ensure_db(ctx),
+            Mode::Ssh => self.ensure_ssh(),
+            Mode::Chat => {}
+        }
+        if requester == egui::ViewportId::ROOT {
+            self.mode = mode;
+        } else if let Some(win) = self.windows.iter_mut().find(|w| w.viewport_id() == requester) {
+            win.mode = mode;
+        }
+        if let Some(holder_vp) = holder {
+            if holder_vp == egui::ViewportId::ROOT {
+                self.mode = current_mode;
+            } else if let Some(win) = self.windows.iter_mut().find(|w| w.viewport_id() == holder_vp) {
+                win.mode = current_mode;
+                if current_mode == Mode::Chat && win.active_chat.is_none() {
+                    win.active_chat = self.state.active;
+                }
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    fn switch_current_mode(&mut self, mode: Mode, ctx: &egui::Context) {
+        if self.mode == mode {
+            return;
+        }
+        let current_vp = ctx.viewport_id();
+        if matches!(mode, Mode::Db | Mode::Ssh) {
+            if let Some(other_vp) = self.other_window_with_mode(current_vp, mode) {
+                self.pending_window_actions.push(WindowAction::Focus(other_vp));
+                return;
+            }
+        }
+        match mode {
+            Mode::Chat => self.mode = Mode::Chat,
+            Mode::Db => self.switch_to_db(ctx),
+            Mode::Ssh => self.switch_to_ssh(),
+        }
+    }
+
+    fn apply_window_actions(&mut self, ctx: &egui::Context) {
+        let actions = std::mem::take(&mut self.pending_window_actions);
+        for action in actions {
+            match action {
+                WindowAction::OpenSmart => {
+                    let mode = self.next_new_window_mode();
+                    self.open_window(mode, None, ctx);
+                }
+                WindowAction::Open { mode, chat } => {
+                    self.open_window(mode, chat, ctx);
+                }
+                WindowAction::Focus(vp) => {
+                    ctx.send_viewport_cmd_to(vp, egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd_to(vp, egui::ViewportCommand::Focus);
+                }
+                WindowAction::SwapMode { requester, mode } => {
+                    self.swap_window_mode(requester, mode, ctx);
+                }
+            }
+        }
+    }
+
+    /// When the user closes the root window while secondary windows remain open,
+    /// promote the first secondary window into root so the remaining window stays alive.
+    fn promote_first_secondary(&mut self, ctx: &egui::Context) -> bool {
+        if self.windows.is_empty() {
+            return false;
+        }
+        let first = self.windows.remove(0);
+        let first_vp = first.viewport_id();
+        let rect_info = ctx.input(|i| i.raw.viewports.get(&first_vp).cloned());
+        self.mode = first.mode;
+        if let Some(chat_id) = first.active_chat {
+            if self.state.chats.iter().any(|c| c.id == chat_id) {
+                self.state.active = Some(chat_id);
+            }
+        }
+        self.show_turns = first.show_turns;
+        self.selected_diff = first.selected_diff;
+        self.diff_ratio = first.diff_ratio;
+        if self.modal_owner == first_vp {
+            self.modal_owner = egui::ViewportId::ROOT;
+        }
+        if self.last_focused == first_vp {
+            self.last_focused = egui::ViewportId::ROOT;
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        if let Some(info) = rect_info {
+            if let Some(outer) = info.outer_rect {
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(outer.min));
+            }
+            if let Some(inner) = info.inner_rect {
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(inner.size()));
+            }
+        }
+        ctx.request_repaint();
+        true
     }
 
     /// Stores which screen is showing so the next launch reopens it.
@@ -1585,13 +1897,14 @@ impl MapAi {
         }
     }
 
-    /// Thin activity rail on the far left: one button per workspace.
+    /// Thin activity rail on the far left: one button per workspace plus multi-window controls.
     fn rail(&mut self, ui: &mut egui::Ui) {
         let palette = design::colors(ui.ctx());
+        let current_vp = ui.ctx().viewport_id();
         let live = self.ssh.as_ref().map_or(0, |ssh| ssh.live_sessions());
         let db_busy = self.db.as_ref().is_some_and(|db| db.running() > 0);
         let chats_running = !self.runners.is_empty();
-        egui::SidePanel::left("rail")
+        egui::SidePanel::left(scoped_id(ui.ctx(), "rail"))
             .exact_width(56.0)
             .resizable(false)
             .show_separator_line(true)
@@ -1606,13 +1919,25 @@ impl MapAi {
                     ui.spacing_mut().item_spacing.y = 6.0;
                     design::mark(ui, &self.icon, 26.0);
                     ui.add_space(12.0);
+                    let click_new_window = ui.input(|i| i.modifiers.command || i.modifiers.shift);
                     for (mode, icon, tip, badge) in [
                         (Mode::Chat, design::Icon::Chat, "Trò chuyện với agent  ⌘1", chats_running),
                         (Mode::Db, design::Icon::Database, "Database  ⌘2", db_busy),
                         (Mode::Ssh, design::Icon::Terminal, "SSH · terminal và tệp  ⌘3", live > 0),
                     ] {
-                        let tip = if cfg!(windows) { tip.replace('⌘', "Ctrl+") } else { tip.to_owned() };
+                        let other_vp = self.other_window_with_mode(current_vp, mode);
                         let selected = self.mode == mode;
+                        let open_elsewhere = !selected && other_vp.is_some();
+                        let base_tip = if cfg!(windows) {
+                            tip.replace('⌘', "Ctrl+")
+                        } else {
+                            tip.to_owned()
+                        };
+                        let full_tip = if open_elsewhere && matches!(mode, Mode::Db | Mode::Ssh) {
+                            format!("{base_tip}\nĐang mở ở cửa sổ khác · bấm để chuyển tới (chuột phải để chuyển về đây)")
+                        } else {
+                            format!("{base_tip}\nChuột phải hoặc bấm giữa để mở ở cửa sổ mới")
+                        };
                         let (rect, response) =
                             ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::click());
                         let fill = if selected {
@@ -1623,11 +1948,25 @@ impl MapAi {
                             Color32::TRANSPARENT
                         };
                         ui.painter().rect_filled(rect, 11, fill);
+                        if open_elsewhere {
+                            ui.painter().rect_stroke(
+                                rect.shrink(0.5),
+                                11,
+                                Stroke::new(1.0_f32, palette.border_strong),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
                         design::paint_icon(
                             ui.painter(),
                             rect.shrink(10.0),
                             icon,
-                            if selected { palette.accent } else { palette.muted },
+                            if selected {
+                                palette.accent
+                            } else if open_elsewhere {
+                                palette.ink
+                            } else {
+                                palette.muted
+                            },
                         );
                         if badge {
                             let dot = egui::pos2(rect.right() - 8.0, rect.top() + 8.0);
@@ -1640,15 +1979,101 @@ impl MapAi {
                         }
                         let response = response
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text(tip);
-                        if response.clicked() {
-                            match mode {
-                                Mode::Chat => self.mode = Mode::Chat,
-                                Mode::Db => self.switch_to_db(&ui.ctx().clone()),
-                                Mode::Ssh => self.switch_to_ssh(),
+                            .on_hover_text(full_tip);
+                        if response.middle_clicked() || (response.clicked() && click_new_window) {
+                            self.pending_window_actions.push(WindowAction::Open {
+                                mode,
+                                chat: (mode == Mode::Chat).then_some(self.state.active).flatten(),
+                            });
+                        } else if response.clicked() {
+                            self.switch_current_mode(mode, &ui.ctx().clone());
+                        }
+                        response.context_menu(|ui| {
+                            ui.set_min_width(210.0);
+                            if matches!(mode, Mode::Db | Mode::Ssh) {
+                                if let Some(target_vp) = other_vp {
+                                    if ui
+                                        .add(design::quiet(format!("Chuyển tới cửa sổ {}", mode.label())))
+                                        .clicked()
+                                    {
+                                        self.pending_window_actions.push(WindowAction::Focus(target_vp));
+                                        ui.close();
+                                    }
+                                    if ui.add(design::quiet("Chuyển về cửa sổ này")).clicked() {
+                                        self.pending_window_actions.push(WindowAction::SwapMode {
+                                            requester: current_vp,
+                                            mode,
+                                        });
+                                        ui.close();
+                                    }
+                                } else if ui
+                                    .add(design::quiet(format!("Mở {} ở cửa sổ mới", mode.label())))
+                                    .clicked()
+                                {
+                                    self.pending_window_actions.push(WindowAction::Open {
+                                        mode,
+                                        chat: None,
+                                    });
+                                    ui.close();
+                                }
+                            } else if ui
+                                .add(design::quiet("Mở Trò chuyện ở cửa sổ mới"))
+                                .clicked()
+                            {
+                                self.pending_window_actions.push(WindowAction::Open {
+                                    mode: Mode::Chat,
+                                    chat: self.state.active,
+                                });
+                                ui.close();
+                            }
+                        });
+                    }
+                    ui.add_space(6.0);
+                    let (div_rect, _) = ui.allocate_exact_size(egui::vec2(26.0, 1.0), egui::Sense::hover());
+                    ui.painter().line_segment(
+                        [div_rect.left_center(), div_rect.right_center()],
+                        Stroke::new(1.0_f32, palette.border),
+                    );
+                    ui.add_space(6.0);
+                    let new_tip = if cfg!(windows) {
+                        "Mở cửa sổ mới  Ctrl+Shift+N\nChuột phải để chọn màn hình cần mở"
+                    } else {
+                        "Mở cửa sổ mới  ⌘⇧N\nChuột phải để chọn màn hình cần mở"
+                    };
+                    let (rect, response) =
+                        ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::click());
+                    if response.hovered() {
+                        ui.painter().rect_filled(rect, 11, palette.hover);
+                    }
+                    design::paint_icon(
+                        ui.painter(),
+                        rect.shrink(10.0),
+                        design::Icon::NewWindow,
+                        if response.hovered() { palette.ink } else { palette.muted },
+                    );
+                    let response = response
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(new_tip);
+                    if response.clicked() {
+                        self.pending_window_actions.push(WindowAction::OpenSmart);
+                    }
+                    response.context_menu(|ui| {
+                        ui.set_min_width(210.0);
+                        for mode in [Mode::Chat, Mode::Db, Mode::Ssh] {
+                            let label = if matches!(mode, Mode::Db | Mode::Ssh) && self.is_mode_open(mode) {
+                                format!("Chuyển tới cửa sổ {}", mode.label())
+                            } else {
+                                format!("Mở {} ở cửa sổ mới", mode.label())
+                            };
+                            if ui.add(design::quiet(label)).clicked() {
+                                self.pending_window_actions.push(WindowAction::Open {
+                                    mode,
+                                    chat: (mode == Mode::Chat).then_some(self.state.active).flatten(),
+                                });
+                                ui.close();
                             }
                         }
-                    }
+                    });
                 });
             });
     }
@@ -1661,7 +2086,7 @@ impl MapAi {
         widgets.hovered.fg_stroke = splitter_stroke(palette, true);
         widgets.active.fg_stroke = splitter_stroke(palette, true);
         widgets.noninteractive.bg_stroke = splitter_stroke(palette, false);
-        egui::SidePanel::left("ssh-sidebar")
+        egui::SidePanel::left(scoped_id(ui.ctx(), "ssh-sidebar"))
             .default_width(224.0)
             .width_range(190.0..=max_width)
             .resizable(true)
@@ -1684,6 +2109,7 @@ impl MapAi {
                         .clicked()
                     {
                         self.settings_section = Some(SettingsSection::Appearance);
+                        self.modal_owner = ui.ctx().viewport_id();
                     }
                     ui.add_space(6.0);
                     design::divider(ui);
@@ -1701,7 +2127,7 @@ impl MapAi {
         widgets.hovered.fg_stroke = splitter_stroke(palette, true);
         widgets.active.fg_stroke = splitter_stroke(palette, true);
         widgets.noninteractive.bg_stroke = splitter_stroke(palette, false);
-        egui::SidePanel::left("db-sidebar")
+        egui::SidePanel::left(scoped_id(ui.ctx(), "db-sidebar"))
             .default_width(224.0)
             .width_range(190.0..=max_width)
             .resizable(true)
@@ -1724,6 +2150,7 @@ impl MapAi {
                         .clicked()
                     {
                         self.settings_section = Some(SettingsSection::Appearance);
+                        self.modal_owner = ui.ctx().viewport_id();
                     }
                     ui.add_space(6.0);
                     design::divider(ui);
@@ -1742,7 +2169,7 @@ impl MapAi {
         widgets.hovered.fg_stroke = splitter_stroke(palette, true);
         widgets.active.fg_stroke = splitter_stroke(palette, true);
         widgets.noninteractive.bg_stroke = splitter_stroke(palette, false);
-        egui::SidePanel::left("history")
+        egui::SidePanel::left(scoped_id(ui.ctx(), "history"))
             .default_width(224.0)
             .width_range(190.0..=max_width)
             .resizable(true)
@@ -1772,9 +2199,8 @@ impl MapAi {
                         .unwrap_or_default();
                     self.new_chat(provider, profile, None);
                     if let Some(id) = self.state.active {
-                        ui.memory_mut(|memory| {
-                            memory.request_focus(egui::Id::new(("composer", id)))
-                        });
+                        let composer_id = scoped_id(ui.ctx(), ("composer", id));
+                        ui.memory_mut(|memory| memory.request_focus(composer_id));
                     }
                 }
                 ui.add_space(21.0);
@@ -1822,8 +2248,16 @@ impl MapAi {
                                 }
                                 response.context_menu(|ui| {
                                     ui.set_min_width(190.0);
+                                    if ui.add(design::quiet("Mở ở cửa sổ mới")).clicked() {
+                                        self.pending_window_actions.push(WindowAction::Open {
+                                            mode: Mode::Chat,
+                                            chat: Some(chat.id),
+                                        });
+                                        ui.close();
+                                    }
                                     if ui.add(design::quiet("Đổi tên")).clicked() {
                                         self.rename = Some((chat.id, chat.title.clone()));
+                                        self.modal_owner = ui.ctx().viewport_id();
                                         ui.close();
                                     }
                                     if ui
@@ -1864,6 +2298,7 @@ impl MapAi {
                                         .clicked()
                                     {
                                         self.confirm_delete = Some(chat.id);
+                                        self.modal_owner = ui.ctx().viewport_id();
                                         ui.close();
                                     }
                                 });
@@ -1891,6 +2326,7 @@ impl MapAi {
                             self.active().map(|chat| chat.provider).unwrap_or_default();
                         self.installed = Provider::ALL.map(|p| p.find().is_some());
                         self.account_panel = true;
+                        self.modal_owner = ui.ctx().viewport_id();
                     }
                     if design::nav_row(
                         ui,
@@ -1899,6 +2335,7 @@ impl MapAi {
                         self.updater.available(),
                     ).clicked() {
                         self.settings_section = Some(SettingsSection::Appearance);
+                        self.modal_owner = ui.ctx().viewport_id();
                     }
                     ui.add_space(6.0);
                     design::divider(ui);
@@ -1959,7 +2396,7 @@ impl MapAi {
                             None => "Model mặc định".into(),
                         });
                     ui.add_enabled_ui(!busy, |ui| {
-                        egui::ComboBox::from_id_salt("conversation-model")
+                        egui::ComboBox::from_id_salt(scoped_id(ui.ctx(), "conversation-model"))
                             .selected_text(design::medium(label.clone(), 13.0).color(palette.muted))
                             .width((text_width(ui, &label, 13.0) + 30.0).min(168.0))
                             .truncate()
@@ -2008,7 +2445,7 @@ impl MapAi {
                                     effort_label(&model.default_effort)
                                 )
                             });
-                            let response = egui::ComboBox::from_id_salt("conversation-effort")
+                            let response = egui::ComboBox::from_id_salt(scoped_id(ui.ctx(), "conversation-effort"))
                                 .selected_text(design::medium(caption, 13.0).color(palette.muted))
                                 .width(text_width(ui, caption, 13.0) + 30.0)
                                 .show_ui(ui, |ui| {
@@ -2111,6 +2548,7 @@ impl MapAi {
                     .clicked()
                 {
                     self.usage.open();
+                    self.modal_owner = ui.ctx().viewport_id();
                 }
                 ui.add_enabled_ui(!busy, |ui| {
                     let label = if status == "Đã đăng xuất" {
@@ -2120,7 +2558,7 @@ impl MapAi {
                     };
                     let max_width = (ui.available_width() - 8.0).clamp(78.0, 245.0);
                     let width = (text_width(ui, &label, 13.0) + 36.0).clamp(78.0, max_width);
-                    egui::ComboBox::from_id_salt("conversation-account")
+                    egui::ComboBox::from_id_salt(scoped_id(ui.ctx(), "conversation-account"))
                         .selected_text(RichText::new(&label).size(13.0).color(if connected {
                             palette.ink
                         } else {
@@ -2158,8 +2596,10 @@ impl MapAi {
             });
         });
         let account_name = self.account_name(provider, &profile);
-        self.usage
-            .show(ui, &self.root, provider, &profile, &account_name, available);
+        if ui.ctx().viewport_id() == self.modal_owner {
+            self.usage
+                .show(ui, &self.root, provider, &profile, &account_name, available);
+        }
         if let (Some(quota), Some(email)) = (
             self.usage.observation.take(),
             self.state.account_email(provider, &profile),
@@ -2169,6 +2609,7 @@ impl MapAi {
         if manage_accounts {
             self.account_provider = provider;
             self.account_panel = true;
+            self.modal_owner = ui.ctx().viewport_id();
         }
         if select != provider {
             let preferred = self.state.preferred_profile(select).to_owned();
@@ -2283,7 +2724,7 @@ impl MapAi {
         let mut dismiss = false;
         let mut request: Option<Option<usize>> = None;
         let message = selection.message.clone();
-        let panel = egui::SidePanel::right("file-diff")
+        let panel = egui::SidePanel::right(scoped_id(ui.ctx(), "file-diff"))
             .resizable(false)
             .show_separator_line(false)
             .exact_width(width)
@@ -2434,6 +2875,7 @@ impl MapAi {
                     count,
                     deletes_file,
                 });
+                self.modal_owner = ui.ctx().viewport_id();
             }
         }
         if close
@@ -2451,7 +2893,7 @@ impl MapAi {
         let palette = design::colors(ui.ctx());
         let x = panel.left();
         let handle = egui::Rect::from_x_y_ranges(x - 5.0..=x + 7.0, panel.y_range());
-        let id = egui::Id::new("diff-splitter");
+        let id = scoped_id(ui.ctx(), "diff-splitter");
         let response = ui.interact(handle, id, egui::Sense::click_and_drag());
         let grab = id.with("grab-offset");
         if response.drag_started() {
@@ -2733,7 +3175,7 @@ impl MapAi {
 
     fn chat(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let palette = design::colors(ctx);
-        egui::TopBottomPanel::top("toolbar")
+        egui::TopBottomPanel::top(scoped_id(ui.ctx(), "toolbar"))
             .frame(
                 Frame::new()
                     .fill(palette.canvas)
@@ -2755,7 +3197,7 @@ impl MapAi {
         } else {
             Layout::top_down(Align::Center)
         };
-        egui::TopBottomPanel::bottom("composer-panel")
+        egui::TopBottomPanel::bottom(scoped_id(ui.ctx(), "composer-panel"))
             .frame(Frame::new().fill(palette.canvas).inner_margin(Margin {
                 left: 24,
                 right: 24,
@@ -2784,7 +3226,7 @@ impl MapAi {
         // Hide the conversation scrollbar while the pointer is at the divider
         // or dragging it, so only the resize cursor shows.
         let near_splitter = split.is_some_and(|(panel, _)| {
-            ctx.is_being_dragged(egui::Id::new("diff-splitter"))
+            ctx.is_being_dragged(scoped_id(ctx, "diff-splitter"))
                 || ctx.pointer_latest_pos().is_some_and(|pointer| {
                     (panel.left() - 18.0..=panel.left() + 10.0).contains(&pointer.x)
                         && panel.y_range().contains(pointer.y)
@@ -2802,7 +3244,7 @@ impl MapAi {
             } else {
                 egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
             })
-            .id_salt(id)
+            .id_salt(scoped_id(ui.ctx(), id))
             .stick_to_bottom(true)
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -2939,6 +3381,7 @@ impl MapAi {
         }
         if let Some((turn, path)) = open_image {
             self.image_preview = Some((ImageOwner::Sent { chat: id, turn }, pasted_image::Preview::open(ctx, path)));
+            self.modal_owner = ctx.viewport_id();
         }
         if earlier {
             self.show_turns += 40;
@@ -2948,7 +3391,8 @@ impl MapAi {
         }
         if let Some(prompt) = suggestion {
             self.drafts.insert(id, prompt.into());
-            ui.memory_mut(|m| m.request_focus(egui::Id::new(("composer", id))));
+            let composer_id = scoped_id(ctx, ("composer", id));
+            ui.memory_mut(|m| m.request_focus(composer_id));
         }
     }
 
@@ -2967,7 +3411,7 @@ impl MapAi {
             }
             ui.add_space(6.0);
         }
-        let field = egui::Id::new(("composer", id));
+        let field = scoped_id(ctx, ("composer", id));
         let focused = ui.memory(|memory| memory.has_focus(field));
         let mut send = false;
         if focused && self.image_preview.is_none() {
@@ -3281,6 +3725,7 @@ impl MapAi {
         }
         if let Some(path) = open_image {
             self.image_preview = Some((ImageOwner::Draft(id), pasted_image::Preview::open(ctx, path)));
+            self.modal_owner = ctx.viewport_id();
         }
         if open_project {
             self.open_folder(id, ctx);
@@ -3607,6 +4052,7 @@ impl MapAi {
                     });
                 if let Some((profile, email)) = analyze {
                     self.usage_devices.open(p, &profile, &email);
+                    self.modal_owner = ctx.viewport_id();
                 }
                 if let Some(profile) = remove_profile {
                     self.confirm_account_removal = Some((p, profile));
@@ -3761,6 +4207,126 @@ impl MapAi {
             self.auth_feedback = None;
         }
     }
+
+    fn render_window(&mut self, ctx: &egui::Context, busy: bool) {
+        let vp = ctx.viewport_id();
+        if ctx.input(|i| i.focused) {
+            self.last_focused = vp;
+        }
+        // ⌘1 / ⌘2 / ⌘3 (Ctrl on Windows) switch between chat, database and SSH;
+        // ⌘⇧N / Ctrl+Shift+N opens a new window.
+        if ctx.input_mut(|i| {
+            i.consume_key(
+                egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                egui::Key::N,
+            )
+        }) {
+            self.pending_window_actions.push(WindowAction::OpenSmart);
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Num1)) {
+            self.switch_current_mode(Mode::Chat, ctx);
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Num2)) {
+            self.switch_current_mode(Mode::Db, ctx);
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Num3)) {
+            self.switch_current_mode(Mode::Ssh, ctx);
+        }
+        // Secondary windows bypass eframe::App::raw_input_hook, so handle image paste here.
+        #[cfg(any(target_os = "macos", windows))]
+        if vp != egui::ViewportId::ROOT
+            && self.mode == Mode::Chat
+            && self.image_preview.is_none()
+            && !self.account_panel
+            && self.settings_section.is_none()
+            && !self.usage.is_open()
+            && !self.usage_devices.is_open()
+            && self.rename.is_none()
+            && self.confirm_delete.is_none()
+            && self.confirm_revert.is_none()
+            && !self.updater.visible
+            && self.picking.is_none()
+        {
+            if let Some(id) = self.state.active {
+                let composer = scoped_id(ctx, ("composer", id));
+                let has_paste = ctx.input(|i| {
+                    i.focused
+                        && i.events
+                            .iter()
+                            .any(|e| matches!(e, egui::Event::Paste(_)))
+                });
+                if has_paste && ctx.memory(|m| m.has_focus(composer)) {
+                    #[cfg(target_os = "macos")]
+                    let attached_paths = self.paste_file_paths(id);
+                    #[cfg(windows)]
+                    let attached_paths = false;
+                    if attached_paths || self.paste_image(ctx, id) {
+                        ctx.input_mut(|i| {
+                            i.events
+                                .retain(|e| !matches!(e, egui::Event::Paste(_)));
+                        });
+                    }
+                }
+            }
+        }
+        let palette = design::colors(ctx);
+        egui::CentralPanel::default()
+            .frame(Frame::new().fill(palette.canvas))
+            .show(ctx, |ui| {
+                self.rail(ui);
+                match self.mode {
+                    Mode::Chat => {
+                        self.sidebar(ui);
+                        self.chat(ui, ctx);
+                    }
+                    Mode::Ssh => {
+                        self.ssh_sidebar(ui, ctx);
+                        if let Some(ssh) = self.ssh.as_mut() {
+                            ssh.show(ui, ctx);
+                        }
+                    }
+                    Mode::Db => {
+                        self.db_sidebar(ui);
+                        if let (Some(db), Some(ssh)) = (self.db.as_mut(), self.ssh.as_mut()) {
+                            db.show(ui, ctx, ssh);
+                        }
+                    }
+                }
+            });
+        if vp == self.modal_owner {
+            self.accounts(ctx);
+            self.usage_devices.show(&self.root, ctx);
+            self.settings(ctx, busy);
+            self.rename_dialog(ctx);
+            self.delete_dialog(ctx);
+            self.revert_dialog(ctx);
+            self.show_image_preview(ctx);
+        }
+        let updater_vp = if self.viewport_open(self.last_focused) {
+            self.last_focused
+        } else {
+            egui::ViewportId::ROOT
+        };
+        if vp == updater_vp {
+            self.updater.show(&self.root, ctx, &self.icon, busy);
+        }
+        if let Some(hub) = &self.tools {
+            let target_vp = hub
+                .questions()
+                .first()
+                .and_then(|q| self.window_showing_chat(q.chat))
+                .unwrap_or(updater_vp);
+            if vp == target_vp {
+                let chats = &self.state.chats;
+                tools::ui::show(ctx, hub, |id| {
+                    chats
+                        .iter()
+                        .find(|chat| chat.id == id)
+                        .map(|chat| chat.title.clone())
+                });
+            }
+        }
+    }
 }
 
 impl eframe::App for MapAi {
@@ -3872,27 +4438,22 @@ impl eframe::App for MapAi {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        let palette = design::colors(ctx);
-        // ⌘1 / ⌘2 / ⌘3 (Ctrl on Windows) switch between chat, database and SSH.
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Num1)) {
-            self.mode = Mode::Chat;
+        if ctx.input(|i| i.viewport().close_requested()) {
+            self.promote_first_secondary(ctx);
         }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Num2)) {
-            self.switch_to_db(ctx);
+        if !self.viewport_open(self.modal_owner) {
+            self.modal_owner = egui::ViewportId::ROOT;
         }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Num3)) {
-            self.switch_to_ssh();
+        if !self.viewport_open(self.last_focused) {
+            self.last_focused = egui::ViewportId::ROOT;
         }
-        // Saved as soon as it changes, so a crash or forced exit still
-        // reopens the same screen.
-        self.remember_mode();
-        // Workspaces keep running in the background; drain their events.
-        if self.mode != Mode::Ssh {
+        // Workspaces keep running in the background; drain their events if no window renders them.
+        if !self.is_mode_open(Mode::Ssh) {
             if let Some(ssh) = self.ssh.as_mut() {
                 ssh.poll(ctx);
             }
         }
-        if self.mode != Mode::Db {
+        if !self.is_mode_open(Mode::Db) {
             if let (Some(db), Some(ssh)) = (self.db.as_mut(), self.ssh.as_mut()) {
                 db.poll(ssh);
             }
@@ -3921,41 +4482,75 @@ impl eframe::App for MapAi {
             can_install && self.settings_section.is_none(),
             can_install,
         );
-        egui::CentralPanel::default()
-            .frame(Frame::new().fill(palette.canvas))
-            .show(ctx, |ui| {
-                self.rail(ui);
-                match self.mode {
-                    Mode::Chat => {
-                        self.sidebar(ui);
-                        self.chat(ui, ctx);
-                    }
-                    Mode::Ssh => {
-                        self.ssh_sidebar(ui, ctx);
-                        if let Some(ssh) = self.ssh.as_mut() {
-                            ssh.show(ui, ctx);
-                        }
-                    }
-                    Mode::Db => {
-                        self.db_sidebar(ui);
-                        if let (Some(db), Some(ssh)) = (self.db.as_mut(), self.ssh.as_mut()) {
-                            db.show(ui, ctx, ssh);
-                        }
-                    }
-                }
-            });
-        self.accounts(ctx);
-        self.usage_devices.show(&self.root, ctx);
-        self.settings(ctx, busy);
-        self.rename_dialog(ctx);
-        self.updater.show(&self.root, ctx, &self.icon, busy);
-        self.delete_dialog(ctx);
-        self.revert_dialog(ctx);
-        self.show_image_preview(ctx);
-        if let Some(hub) = &self.tools {
-            let chats = &self.state.chats;
-            tools::ui::show(ctx, hub, |id| chats.iter().find(|chat| chat.id == id).map(|chat| chat.title.clone()));
+
+        // Render the root window.
+        self.render_window(ctx, busy);
+        // Saved as soon as it changes, so a crash or forced exit still
+        // reopens the same screen.
+        self.remember_mode();
+        let root_title = self.window_title(self.mode, self.state.active);
+        if root_title != self.last_root_title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(root_title.clone()));
+            self.last_root_title = root_title;
         }
+
+        // Render every open secondary OS window, sharing the same live app state.
+        let count = self.windows.len();
+        let mut kept = Vec::with_capacity(count);
+        for _ in 0..count {
+            let mut win = self.windows.remove(0);
+            if win
+                .active_chat
+                .is_none_or(|id| !self.state.chats.iter().any(|c| c.id == id))
+            {
+                win.active_chat = self.state.active;
+            }
+            let vp = win.viewport_id();
+            let title = self.window_title(win.mode, win.active_chat);
+            let builder = egui::ViewportBuilder::default()
+                .with_title(title)
+                .with_inner_size([1080.0, 740.0])
+                .with_min_inner_size([760.0, 550.0])
+                .with_icon(Arc::clone(&self.window_icon));
+            let mut closed = false;
+
+            self.root_stashed = Some((self.mode, self.state.active));
+            self.rendering_vp = Some(vp);
+            std::mem::swap(&mut self.mode, &mut win.mode);
+            std::mem::swap(&mut self.state.active, &mut win.active_chat);
+            std::mem::swap(&mut self.show_turns, &mut win.show_turns);
+            std::mem::swap(&mut self.selected_diff, &mut win.selected_diff);
+            std::mem::swap(&mut self.diff_ratio, &mut win.diff_ratio);
+
+            ctx.show_viewport_immediate(vp, builder, |child_ctx, _class| {
+                if child_ctx.input(|i| i.viewport().close_requested()) {
+                    closed = true;
+                    return;
+                }
+                self.render_window(child_ctx, busy);
+            });
+
+            std::mem::swap(&mut self.mode, &mut win.mode);
+            std::mem::swap(&mut self.state.active, &mut win.active_chat);
+            std::mem::swap(&mut self.show_turns, &mut win.show_turns);
+            std::mem::swap(&mut self.selected_diff, &mut win.selected_diff);
+            std::mem::swap(&mut self.diff_ratio, &mut win.diff_ratio);
+            self.rendering_vp = None;
+            self.root_stashed = None;
+
+            if closed {
+                if self.modal_owner == vp {
+                    self.modal_owner = egui::ViewportId::ROOT;
+                }
+                if self.last_focused == vp {
+                    self.last_focused = egui::ViewportId::ROOT;
+                }
+            } else {
+                kept.push(win);
+            }
+        }
+        self.windows = kept;
+        self.apply_window_actions(ctx);
         self.remote_sync();
     }
 }
@@ -4758,5 +5353,101 @@ fn open_antigravity_app() -> std::io::Result<()> {
         } else {
             platform::open("https://antigravity.google/download")
         }
+    }
+}
+
+#[cfg(test)]
+mod multi_window_tests {
+    use super::*;
+
+    fn test_app(name: &str) -> (egui::Context, MapAi, PathBuf) {
+        let root = std::env::temp_dir().join(format!("mapai-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ctx = egui::Context::default();
+        let app = MapAi::new(&ctx, egui::ColorImage::filled([1, 1], Color32::WHITE), root.clone());
+        (ctx, app, root)
+    }
+
+    #[test]
+    fn smart_new_window_opens_db_then_ssh_then_chat_and_shares_state() {
+        let (ctx, mut app, root) = test_app("mw-smart");
+        assert_eq!(app.mode, Mode::Chat);
+        assert_eq!(app.next_new_window_mode(), Mode::Db);
+
+        let db_vp = app.open_window(app.next_new_window_mode(), None, &ctx);
+        assert_eq!(app.windows.len(), 1);
+        assert_eq!(app.windows[0].mode, Mode::Db);
+        assert!(app.db.is_some());
+        assert!(app.ssh.is_some());
+
+        // Opening DB again focuses the existing DB window instead of duplicating it.
+        assert_eq!(app.open_window(Mode::Db, None, &ctx), db_vp);
+        assert_eq!(app.windows.len(), 1);
+
+        // Next smart window picks SSH, then Chat (multiple chat windows allowed).
+        assert_eq!(app.next_new_window_mode(), Mode::Ssh);
+        let ssh_vp = app.open_window(app.next_new_window_mode(), None, &ctx);
+        assert_eq!(app.windows.len(), 2);
+        assert_eq!(app.open_window(Mode::Ssh, None, &ctx), ssh_vp);
+
+        assert_eq!(app.next_new_window_mode(), Mode::Chat);
+        app.new_chat(Provider::Codex, String::new(), None);
+        let second_chat = app.state.active.unwrap();
+        let chat_vp = app.open_window(Mode::Chat, Some(second_chat), &ctx);
+        assert_ne!(chat_vp, egui::ViewportId::ROOT);
+        assert_eq!(app.windows.len(), 3);
+        assert_eq!(app.windows[2].active_chat, Some(second_chat));
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn swapping_mode_and_promoting_secondary_on_root_close_preserve_workspaces() {
+        let (ctx, mut app, root) = test_app("mw-swap-promote");
+        let db_vp = app.open_window(Mode::Db, None, &ctx);
+        assert_eq!(app.mode, Mode::Chat);
+        assert_eq!(app.windows[0].mode, Mode::Db);
+
+        // Swapping DB into root moves Chat into the secondary window.
+        app.swap_window_mode(egui::ViewportId::ROOT, Mode::Db, &ctx);
+        assert_eq!(app.mode, Mode::Db);
+        assert_eq!(app.windows[0].mode, Mode::Chat);
+        assert_eq!(app.windows[0].viewport_id(), db_vp);
+
+        // Closing root promotes the secondary window into root instead of quitting.
+        assert!(app.promote_first_secondary(&ctx));
+        assert_eq!(app.mode, Mode::Chat);
+        assert!(app.windows.is_empty());
+        // With no secondary windows left, closing root allows exit.
+        assert!(!app.promote_first_secondary(&ctx));
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn deleting_chat_updates_secondary_chat_windows() {
+        let (ctx, mut app, root) = test_app("mw-delete-chat");
+        let first = app.state.active.unwrap();
+        // Give the first chat a turn so new_chat keeps it instead of replacing an empty chat.
+        app.state.chats[0].turns.push(Turn {
+            prompt: "hello".into(),
+            attachments: Vec::new(),
+            images: Vec::new(),
+            answer: "world".into(),
+            tools: Vec::new(),
+            changes: Vec::new(),
+            provider: Some(Provider::Codex),
+            status: None,
+        });
+        app.new_chat(Provider::Codex, String::new(), None);
+        let second = app.state.active.unwrap();
+        assert_ne!(first, second);
+        app.open_window(Mode::Chat, Some(second), &ctx);
+        app.state.active = Some(first);
+
+        app.remove_chat(second, false);
+        assert_eq!(app.windows[0].active_chat, Some(first));
+
+        let _ = std::fs::remove_dir_all(root);
     }
 }

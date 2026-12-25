@@ -317,6 +317,7 @@ pub enum Icon {
     Grid,
     Eye,
     Database,
+    NewWindow,
     Back,
     Forward,
 }
@@ -610,6 +611,25 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
             painter.line(ellipse(4.8, false), pen);
             painter.line_segment([p(-6.0, -4.5), p(-6.0, 4.8)], pen);
             painter.line_segment([p(6.0, -4.5), p(6.0, 4.8)], pen);
+        }
+        Icon::NewWindow => {
+            // Two overlapping windows to signify opening another Map AI window.
+            painter.line(
+                vec![
+                    p(-6.2, 2.2),
+                    p(-6.2, -5.8),
+                    p(2.2, -5.8),
+                    p(2.2, -3.4),
+                ],
+                pen,
+            );
+            painter.rect_stroke(
+                Rect::from_min_max(p(-2.5, -2.5), p(6.2, 5.8)),
+                1.6 * s,
+                pen,
+                egui::StrokeKind::Middle,
+            );
+            painter.line_segment([p(-2.5, -0.3), p(6.2, -0.3)], pen);
         }
         Icon::Back => {
             painter.line(vec![p(2.5, -5.0), p(-2.5, 0.0), p(2.5, 5.0)], pen);

@@ -527,13 +527,11 @@ pub fn show(ws: &mut Workspace, ctx: &egui::Context, ssh: &mut ssh::Workspace) {
             let close = modal(ctx, "db-export-rows", 500.0, |ui| {
                 ui.label(design::headline("Xuất kết quả", 18.0));
                 ui.add_space(8.0);
-                ui.radio_value(all, false, format!("Đã tải · {} dòng", set.rows.len()));
                 if plan.is_some() {
                     ui.radio_value(all, true, "Toàn bộ kết quả SELECT");
-                    if *all {
-                        ui.label("Chạy lại câu SELECT trên kết nối mới, giữ nguyên bộ lọc và LIMIT. Dữ liệu có thể đã thay đổi.");
-                    }
-                } else {
+                }
+                ui.radio_value(all, false, format!("Đã tải · {} dòng", set.rows.len()));
+                if plan.is_none() {
                     ui.label("Để xuất toàn bộ, hãy chạy riêng một câu SELECT chỉ đọc.");
                 }
                 ui.add_space(10.0);
@@ -1779,6 +1777,7 @@ pub fn picked(ws: &mut Workspace, pick: Pick, path: PathBuf, ssh: &mut ssh::Work
             }
         }
         Pick::ExportRows(set, format) => {
+            let path = ensure_extension(path, format.extension());
             let result = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(std::path::Path::new(".")))
                 .map_err(|e| e.to_string()).and_then(|mut tmp| {
                     let mut writer = transfer::Writer::new(std::io::BufWriter::new(tmp.as_file_mut()), format, "result", Family::Postgres);
@@ -1793,6 +1792,7 @@ pub fn picked(ws: &mut Workspace, pick: Pick, path: PathBuf, ssh: &mut ssh::Work
             });
         }
         Pick::ExportTo(plan) => {
+            let path = ensure_extension(path, plan.format.extension());
             let id = ws.next();
             let job = backup::Job::export(id, format!("Xuất {}", plan.name), ws.ctx.clone());
             ws.open_job(plan.conn, &plan.db, job.clone());
@@ -1836,5 +1836,50 @@ pub fn picked(ws: &mut Workspace, pick: Pick, path: PathBuf, ssh: &mut ssh::Work
                 Err(error) => job.finish(Err(error)),
             }
         }
+    }
+}
+
+pub(crate) fn ensure_extension(path: PathBuf, ext: &str) -> PathBuf {
+    let ext = ext.trim_start_matches('.');
+    if ext.is_empty() {
+        return path;
+    }
+    let matches = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case(ext));
+    if matches {
+        path
+    } else {
+        let mut os = path.into_os_string();
+        os.push(".");
+        os.push(ext);
+        PathBuf::from(os)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ensure_extension;
+    use std::path::PathBuf;
+
+    #[test]
+    fn ensure_extension_appends_format_suffix_when_missing() {
+        assert_eq!(
+            ensure_extension(PathBuf::from(r"C:\Users\nguye\Downloads\bom_NAN"), "xlsx"),
+            PathBuf::from(r"C:\Users\nguye\Downloads\bom_NAN.xlsx")
+        );
+        assert_eq!(
+            ensure_extension(PathBuf::from("bom_NAN.xlsx"), "xlsx"),
+            PathBuf::from("bom_NAN.xlsx")
+        );
+        assert_eq!(
+            ensure_extension(PathBuf::from("bom_NAN.XLSX"), "xlsx"),
+            PathBuf::from("bom_NAN.XLSX")
+        );
+        assert_eq!(
+            ensure_extension(PathBuf::from("report.2026"), "csv"),
+            PathBuf::from("report.2026.csv")
+        );
     }
 }

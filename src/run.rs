@@ -1112,7 +1112,15 @@ pub fn save_path(title: &str, file_name: &str, finish: impl Fn(io::Result<Option
     let title = title.to_owned();
     let file_name = file_name.to_owned();
     thread::spawn(move || {
-        let path = rfd::FileDialog::new().set_title(title).set_file_name(file_name).save_file();
+        let mut dialog = rfd::FileDialog::new().set_title(title).set_file_name(&file_name);
+        if let Some(ext) = Path::new(&file_name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|e| !e.is_empty())
+        {
+            dialog = dialog.add_filter(ext.to_ascii_uppercase(), &[ext]);
+        }
+        let path = dialog.save_file();
         finish(Ok(path));
     });
 }

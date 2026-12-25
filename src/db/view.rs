@@ -1004,7 +1004,8 @@ fn query_view(ws: &mut Workspace, ui: &mut egui::Ui, ctx: &egui::Context, tab: &
         if let Some(set) = query.outcome.as_ref().and_then(|o| o.sets.get(query.active_set)) {
             let plan = query.export_plan.clone().filter(|_| !query.running && !query.restored
                 && query.outcome.as_ref().is_some_and(|o| o.sets.len() == 1));
-            ws.dialog = Some(dialogs::Dialog::ExportRows { plan, all: false, set: set.clone(), format: super::transfer::Format::Csv, name: tab.db.clone() });
+            let all = plan.is_some();
+            ws.dialog = Some(dialogs::Dialog::ExportRows { plan, all, set: set.clone(), format: super::transfer::Format::Csv, name: tab.db.clone() });
         }
     }
     if let Some(schema) = change_schema {
