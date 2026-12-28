@@ -15,15 +15,18 @@ pub struct Pair {
     pub off: bool,
     pub key: String,
     pub value: String,
+    /// Description column, never sent.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub note: String,
 }
 
 impl Pair {
     pub fn new(key: impl Into<String>, value: impl Into<String>) -> Self {
-        Self { off: false, key: key.into(), value: value.into() }
+        Self { key: key.into(), value: value.into(), ..Default::default() }
     }
 
     pub fn is_blank(&self) -> bool {
-        self.key.is_empty() && self.value.is_empty()
+        self.key.is_empty() && self.value.is_empty() && self.note.is_empty()
     }
 }
 
@@ -48,6 +51,7 @@ pub enum BodyKind {
     Form,
     Multipart,
     File,
+    Graphql,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
@@ -57,6 +61,8 @@ pub enum Lang {
     Json,
     Xml,
     Text,
+    Html,
+    Javascript,
 }
 
 impl Lang {
@@ -65,6 +71,18 @@ impl Lang {
             Self::Json => "application/json",
             Self::Xml => "application/xml",
             Self::Text => "text/plain",
+            Self::Html => "text/html",
+            Self::Javascript => "application/javascript",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Json => "JSON",
+            Self::Xml => "XML",
+            Self::Text => "Text",
+            Self::Html => "HTML",
+            Self::Javascript => "JavaScript",
         }
     }
 }
@@ -79,6 +97,9 @@ pub struct Body {
     pub form: Vec<Pair>,
     pub fields: Vec<Field>,
     pub file: String,
+    /// GraphQL query and its JSON variables.
+    pub query: String,
+    pub variables: String,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -100,6 +121,34 @@ pub struct Auth {
     pub password: String,
     pub key: String,
     pub value: String,
+    /// API key goes into the query string instead of a header.
+    pub in_query: bool,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CheckKind {
+    /// `200`, `2xx`, or several separated by commas.
+    #[default]
+    Status,
+    /// Faster than `value` milliseconds.
+    Time,
+    /// The body contains `value`.
+    Contains,
+    /// JSON at `target` equals `value`; an empty `value` only requires it to exist.
+    Json,
+    /// Header `target` contains `value`.
+    Header,
+}
+
+/// One automatic check of the response.
+#[derive(Clone, Default, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Check {
+    pub off: bool,
+    pub kind: CheckKind,
+    pub target: String,
+    pub value: String,
 }
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
@@ -119,6 +168,12 @@ pub struct Request {
     pub insecure: bool,
     pub no_redirect: bool,
     pub timeout: u32,
+    /// Neither send nor store cookies.
+    pub no_cookies: bool,
+    pub docs: String,
+    pub checks: Vec<Check>,
+    /// Variable name = path into the JSON response, saved after each success.
+    pub captures: Vec<Pair>,
 }
 
 impl Default for Request {
@@ -136,6 +191,10 @@ impl Default for Request {
             insecure: false,
             no_redirect: false,
             timeout: 60,
+            no_cookies: false,
+            docs: String::new(),
+            checks: Vec::new(),
+            captures: Vec::new(),
         }
     }
 }
@@ -185,7 +244,15 @@ impl Request {
 
     /// Same call regardless of name and place in the list.
     pub fn same_call(&self, other: &Self) -> bool {
-        let bare = |r: &Self| Self { id: 0, name: String::new(), folder: None, ..r.clone() };
+        let bare = |r: &Self| Self {
+            id: 0,
+            name: String::new(),
+            folder: None,
+            docs: String::new(),
+            checks: Vec::new(),
+            captures: Vec::new(),
+            ..r.clone()
+        };
         bare(self) == bare(other)
     }
 
@@ -200,12 +267,13 @@ impl Request {
                 let (key, value) = part.split_once('=').unwrap_or((part, ""));
                 Pair::new(key, value)
             });
+        let live = |p: &Pair| !p.off && !(p.key.is_empty() && p.value.is_empty());
         let mut merged = Vec::new();
         for old in std::mem::take(&mut self.params) {
-            if old.off {
+            if !live(&old) {
                 merged.push(old);
             } else if let Some(pair) = fresh.next() {
-                merged.push(pair);
+                merged.push(Pair { note: old.note, ..pair });
             }
         }
         merged.extend(fresh);
@@ -217,7 +285,7 @@ impl Request {
         let query = self
             .params
             .iter()
-            .filter(|p| !p.off && !p.is_blank())
+            .filter(|p| !p.off && !(p.key.is_empty() && p.value.is_empty()))
             .map(|p| format!("{}={}", query_part(&p.key, true), query_part(&p.value, false)))
             .collect::<Vec<_>>()
             .join("&");
@@ -235,7 +303,7 @@ impl Request {
     }
 
     fn body_size(&self) -> usize {
-        self.body.text.len() + self.body.form.iter().map(|p| p.value.len()).sum::<usize>()
+        self.body.text.len() + self.body.query.len() + self.body.variables.len() + self.body.form.iter().map(|p| p.value.len()).sum::<usize>()
     }
 }
 
@@ -245,6 +313,31 @@ pub struct Folder {
     pub id: u64,
     pub name: String,
     pub closed: bool,
+    pub parent: Option<u64>,
+}
+
+/// A named set of variables, e.g. Dev and Production.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Environment {
+    pub id: u64,
+    pub name: String,
+    pub vars: Vec<Pair>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Item {
+    Request(u64),
+    Folder(u64),
+}
+
+/// Where a dragged item lands.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Spot {
+    /// At the end of a folder, or of the top level.
+    Into(Option<u64>),
+    Before(Item),
+    After(Item),
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -266,7 +359,11 @@ pub struct Library {
     pub requests: Vec<Request>,
     pub open: Vec<u64>,
     pub active: Option<u64>,
+    /// Shared by every environment.
     pub vars: Vec<Pair>,
+    pub environments: Vec<Environment>,
+    pub environment: Option<u64>,
+    pub cookies: Vec<super::cookies::Cookie>,
     pub history: Vec<Past>,
     pub history_open: bool,
     pub show_curl: bool,
@@ -283,7 +380,118 @@ impl Library {
         if library.active.is_none_or(|id| !library.open.contains(&id)) {
             library.active = library.open.last().copied();
         }
+        // Nothing may end up under a folder that does not exist or contains itself.
+        let ids: Vec<u64> = library.folders.iter().map(|f| f.id).collect();
+        for request in &mut library.requests {
+            request.folder = request.folder.filter(|f| ids.contains(f));
+        }
+        for at in 0..library.folders.len() {
+            let folder = &library.folders[at];
+            if folder.parent.is_some_and(|p| !ids.contains(&p) || library.is_inside(p, folder.id)) {
+                library.folders[at].parent = None;
+            }
+        }
         Ok(library)
+    }
+
+    pub fn folder(&self, id: u64) -> Option<&Folder> {
+        self.folders.iter().find(|f| f.id == id)
+    }
+
+    /// Is `folder` the folder `root` itself or somewhere below it?
+    pub fn is_inside(&self, folder: u64, root: u64) -> bool {
+        let mut at = Some(folder);
+        for _ in 0..=self.folders.len() {
+            match at {
+                Some(id) if id == root => return true,
+                Some(id) => at = self.folder(id).and_then(|f| f.parent),
+                None => return false,
+            }
+        }
+        false
+    }
+
+    /// Names from the outermost folder down to `folder`.
+    pub fn trail(&self, folder: Option<u64>) -> Vec<&str> {
+        let mut names = Vec::new();
+        let mut at = folder;
+        while let Some(folder) = at.and_then(|id| self.folder(id)).filter(|_| names.len() <= self.folders.len()) {
+            names.push(folder.name.as_str());
+            at = folder.parent;
+        }
+        names.reverse();
+        names
+    }
+
+    fn home_of(&self, item: Item) -> Option<u64> {
+        match item {
+            Item::Request(id) => self.request(id)?.folder,
+            Item::Folder(id) => self.folder(id)?.parent,
+        }
+    }
+
+    /// Moves an item. False when it cannot go there (a folder into itself).
+    pub fn place(&mut self, item: Item, spot: Spot) -> bool {
+        let (home, anchor) = match spot {
+            Spot::Into(folder) => (folder, None),
+            Spot::Before(other) | Spot::After(other) if other == item => return false,
+            Spot::Before(other) => (self.home_of(other), Some((other, 0))),
+            Spot::After(other) => (self.home_of(other), Some((other, 1))),
+        };
+        match item {
+            Item::Request(id) => {
+                let Some(from) = self.requests.iter().position(|r| r.id == id) else { return false };
+                let mut request = self.requests.remove(from);
+                request.folder = home;
+                let at = match anchor {
+                    Some((Item::Request(other), step)) => self.requests.iter().position(|r| r.id == other).map(|at| at + step),
+                    _ => None,
+                };
+                self.requests.insert(at.unwrap_or(self.requests.len()), request);
+            }
+            Item::Folder(id) => {
+                if home.is_some_and(|home| self.is_inside(home, id)) {
+                    return false;
+                }
+                let Some(from) = self.folders.iter().position(|f| f.id == id) else { return false };
+                let mut folder = self.folders.remove(from);
+                folder.parent = home;
+                let at = match anchor {
+                    Some((Item::Folder(other), step)) => self.folders.iter().position(|f| f.id == other).map(|at| at + step),
+                    _ => None,
+                };
+                self.folders.insert(at.unwrap_or(self.folders.len()), folder);
+            }
+        }
+        // Show where it went.
+        let mut open = home;
+        while let Some(folder) = open.and_then(|id| self.folders.iter_mut().find(|f| f.id == id)) {
+            folder.closed = false;
+            open = folder.parent;
+        }
+        true
+    }
+
+    /// Variables in effect: the chosen environment first, then the shared ones.
+    pub fn active_vars(&self) -> Vec<Pair> {
+        let chosen = self.environments.iter().find(|e| Some(e.id) == self.environment);
+        chosen.map(|e| e.vars.as_slice()).unwrap_or_default().iter().chain(&self.vars).cloned().collect()
+    }
+
+    /// Updates the variable where it is defined, else adds it to the chosen environment.
+    pub fn set_variable(&mut self, name: &str, value: String) {
+        let live = |v: &Pair| !v.off && v.key.trim() == name;
+        let chosen = self.environments.iter_mut().find(|e| Some(e.id) == self.environment);
+        let mut home = &mut self.vars;
+        if let Some(chosen) = chosen {
+            if chosen.vars.iter().any(live) || !home.iter().any(live) {
+                home = &mut chosen.vars;
+            }
+        }
+        match home.iter_mut().find(|v| live(v)) {
+            Some(pair) => pair.value = value,
+            None => home.push(Pair::new(name, value)),
+        }
     }
 
     pub fn next(&mut self) -> u64 {
@@ -363,6 +571,33 @@ pub fn placeholders(text: &str) -> Vec<(usize, usize, &str)> {
     found
 }
 
+/// `{{$guid}}` and friends, new on every send.
+pub fn dynamic(name: &str) -> Option<String> {
+    let random = || {
+        let mut bytes = [0u8; 16];
+        let _ = getrandom::getrandom(&mut bytes);
+        bytes
+    };
+    let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    Some(match name {
+        "$guid" | "$randomUUID" => {
+            let mut b = random();
+            b[6] = b[6] & 0x0F | 0x40;
+            b[8] = b[8] & 0x3F | 0x80;
+            let hex: String = b.iter().map(|b| format!("{b:02x}")).collect();
+            format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..])
+        }
+        "$timestamp" => now().as_secs().to_string(),
+        "$isoTimestamp" => super::cookies::iso_time(now()),
+        "$randomInt" => (u32::from_le_bytes(random()[..4].try_into().unwrap_or_default()) % 1001).to_string(),
+        _ => return None,
+    })
+}
+
+pub fn is_known(vars: &[Pair], name: &str) -> bool {
+    variable(vars, name).is_some() || dynamic(name).is_some()
+}
+
 pub fn variable<'a>(vars: &'a [Pair], name: &str) -> Option<&'a str> {
     vars.iter().find(|v| !v.off && v.key.trim() == name).map(|v| v.value.as_str())
 }
@@ -372,9 +607,9 @@ pub fn expand(text: &str, vars: &[Pair]) -> String {
     let mut out = String::with_capacity(text.len());
     let mut last = 0;
     for (start, end, name) in placeholders(text) {
-        if let Some(value) = variable(vars, name) {
+        if let Some(value) = variable(vars, name).map(str::to_owned).or_else(|| dynamic(name)) {
             out.push_str(&text[last..start]);
-            out.push_str(value);
+            out.push_str(&value);
             last = end;
         }
     }
@@ -398,6 +633,8 @@ pub struct Prepared {
     pub insecure: bool,
     pub follow: bool,
     pub timeout: u32,
+    /// None = cookies are switched off for this request.
+    pub cookies: Option<Vec<super::cookies::Cookie>>,
 }
 
 impl Prepared {
@@ -447,6 +684,7 @@ pub fn automatic_type(body: &Body) -> Option<&'static str> {
     match body.kind {
         BodyKind::None => None,
         BodyKind::Raw => Some(body.lang.mime()),
+        BodyKind::Graphql => Some("application/json"),
         BodyKind::Form => Some("application/x-www-form-urlencoded"),
         BodyKind::Multipart => Some("multipart/form-data"),
         BodyKind::File => Some("application/octet-stream"),
@@ -485,6 +723,15 @@ pub fn prepare(request: &Request, vars: &[Pair]) -> Result<Prepared, String> {
             let pair = base64::engine::general_purpose::STANDARD.encode(pair);
             Some(("Authorization".to_owned(), format!("Basic {pair}")))
         }
+        AuthKind::Header if auth.in_query => {
+            let key = expand(auth.key.trim(), vars);
+            if !key.is_empty() {
+                let hash = url.find('#').unwrap_or(url.len());
+                let mark = if url[..hash].contains('?') { '&' } else { '?' };
+                url.insert_str(hash, &format!("{mark}{}={}", form_encode(&key), form_encode(&expand(auth.value.trim(), vars))));
+            }
+            None
+        }
         AuthKind::Header => {
             let key = expand(auth.key.trim(), vars);
             (!key.is_empty()).then(|| (key, expand(auth.value.trim(), vars)))
@@ -499,10 +746,19 @@ pub fn prepare(request: &Request, vars: &[Pair]) -> Result<Prepared, String> {
     let payload = match body.kind {
         BodyKind::None => Payload::Empty,
         BodyKind::Raw => Payload::Text(expand(&body.text, vars)),
+        BodyKind::Graphql => {
+            let variables = expand(body.variables.trim(), vars);
+            let variables = if variables.is_empty() { "{}".into() } else { variables };
+            if !super::json::is_valid(&variables) {
+                return Err("GraphQL Variables chưa phải JSON hợp lệ.".into());
+            }
+            let query = serde_json::Value::from(expand(&body.query, vars));
+            Payload::Text(format!("{{\"query\":{query},\"variables\":{variables}}}"))
+        }
         BodyKind::Form => Payload::Text(
             body.form
                 .iter()
-                .filter(|p| !p.off && !p.is_blank())
+                .filter(|p| !p.off && !(p.key.is_empty() && p.value.is_empty()))
                 .map(|p| format!("{}={}", form_encode(&expand(&p.key, vars)), form_encode(&expand(&p.value, vars))))
                 .collect::<Vec<_>>()
                 .join("&"),
@@ -538,6 +794,7 @@ pub fn prepare(request: &Request, vars: &[Pair]) -> Result<Prepared, String> {
         insecure: request.insecure,
         follow: !request.no_redirect,
         timeout: request.timeout.max(1),
+        cookies: (!request.no_cookies).then(Vec::new),
     })
 }
 
@@ -594,5 +851,57 @@ mod tests {
         lib.remember(&r, 500, 6);
         assert_eq!(lib.history.len(), 1);
         assert_eq!(lib.history[0].status, 500);
+    }
+
+    #[test]
+    fn items_move_between_folders_and_never_into_themselves() {
+        let mut lib = Library::default();
+        for (id, parent) in [(100, None), (101, Some(100)), (102, None)] {
+            lib.folders.push(Folder { id, name: format!("f{id}"), closed: true, parent });
+        }
+        let [a, b, c] = ["a", "b", "c"].map(|n| lib.add(Request { url: n.into(), ..Default::default() }));
+        let order = |lib: &Library| lib.requests.iter().map(|r| (r.id, r.folder)).collect::<Vec<_>>();
+        assert!(lib.place(Item::Request(c), Spot::Before(Item::Request(a))));
+        assert_eq!(order(&lib), [(c, None), (a, None), (b, None)]);
+        assert!(lib.place(Item::Request(a), Spot::Into(Some(101))));
+        assert_eq!(order(&lib), [(c, None), (b, None), (a, Some(101))]);
+        assert!(!lib.folders[0].closed && !lib.folders[1].closed && lib.folders[2].closed);
+        assert_eq!(lib.trail(Some(101)), ["f100", "f101"]);
+        assert!(lib.place(Item::Request(b), Spot::After(Item::Request(a))));
+        assert_eq!(order(&lib)[2], (b, Some(101)));
+        assert!(!lib.place(Item::Folder(100), Spot::Into(Some(101))));
+        assert!(!lib.place(Item::Folder(100), Spot::Before(Item::Folder(101))));
+        assert!(!lib.place(Item::Folder(100), Spot::After(Item::Folder(100))));
+        assert_eq!(lib.folders.len(), 3);
+        assert!(lib.place(Item::Folder(102), Spot::Before(Item::Folder(101))));
+        assert_eq!(lib.folders.iter().map(|f| (f.id, f.parent)).collect::<Vec<_>>(), [(100, None), (102, Some(100)), (101, Some(100))]);
+    }
+
+    #[test]
+    fn environment_wins_and_captured_values_go_where_they_belong() {
+        let mut lib = Library { vars: vec![Pair::new("host", "g"), Pair::new("only", "1")], ..Default::default() };
+        lib.set_variable("token", "t0".into());
+        lib.environments.push(Environment { id: 9, name: "Dev".into(), vars: vec![Pair::new("host", "dev")] });
+        assert_eq!(expand("{{host}}", &lib.active_vars()), "g");
+        lib.environment = Some(9);
+        assert_eq!(expand("{{host}}{{only}}", &lib.active_vars()), "dev1");
+        lib.set_variable("token", "t1".into());
+        lib.set_variable("host", "dev2".into());
+        lib.set_variable("new", "n".into());
+        assert_eq!(expand("{{token}}{{host}}{{new}}", &lib.active_vars()), "t1dev2n");
+        assert_eq!((lib.vars.len(), lib.environments[0].vars.len()), (3, 2));
+        assert_eq!(expand("{{$guid}}", &[]).len(), 36);
+    }
+
+    #[test]
+    fn graphql_and_query_keys_are_prepared() {
+        let mut r = Request { url: "a.vn/x?q=1#h".into(), ..Default::default() };
+        r.auth = Auth { kind: AuthKind::Header, key: "api key".into(), value: "a&b".into(), in_query: true, ..Default::default() };
+        r.body = Body { kind: BodyKind::Graphql, query: "{ a(b: \"c\") }".into(), ..Default::default() };
+        let p = prepare(&r, &[]).unwrap();
+        assert_eq!(p.url, "http://a.vn/x?q=1&api+key=a%26b#h");
+        assert!(matches!(p.payload, Payload::Text(ref t) if t == r#"{"query":"{ a(b: \"c\") }","variables":{}}"#));
+        r.body.variables = "{x".into();
+        assert!(prepare(&r, &[]).is_err());
     }
 }

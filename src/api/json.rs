@@ -161,8 +161,8 @@ pub fn highlight(text: &str, lang: Lang, font: FontId, dark: bool) -> LayoutJob 
     let bytes = text.as_bytes();
     let mut i = 0;
     match lang {
-        Lang::Text => with_variables(text, colors.plain),
-        Lang::Xml => {
+        Lang::Text | Lang::Javascript => with_variables(text, colors.plain),
+        Lang::Xml | Lang::Html => {
             while i < bytes.len() {
                 let start = i;
                 if bytes[i] == b'<' {

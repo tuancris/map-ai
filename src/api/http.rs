@@ -1,6 +1,9 @@
 //! Sends one prepared request on a worker thread and gathers the response.
 
-use super::model::{Field, Lang, Payload, Prepared};
+use super::{
+    cookies::{self, Cookie},
+    model::{Field, Lang, Payload, Prepared},
+};
 use std::{
     io::{Read, Write},
     sync::{Arc, OnceLock},
@@ -26,6 +29,8 @@ pub struct Reply {
     pub wire: usize,
     pub first_byte: Duration,
     pub total: Duration,
+    /// Every Set-Cookie accepted on the way, oldest first.
+    pub cookies: Vec<Cookie>,
     /// Set when redirects led somewhere else.
     pub final_url: Option<String>,
     /// The body is incomplete for this reason.
@@ -170,10 +175,19 @@ fn run(request: Prepared, start: Instant) -> Result<Reply, Problem> {
     };
     let deadline = start + Duration::from_secs(request.timeout.into());
     let mut redirects = 0;
+    let mut jar = request.cookies.clone();
+    let mut received = Vec::new();
     let response = loop {
         let mut builder = Request::builder().method(method.clone()).uri(url.as_str());
-        for (name, value) in &headers {
+        for (name, value) in headers.iter().filter(|(name, _)| *name != header::COOKIE) {
             builder = builder.header(name, value);
+        }
+        // Typed cookies win over stored ones of the same name.
+        let typed = headers.iter().filter(|(name, _)| *name == header::COOKIE).map(|(_, value)| value.as_bytes());
+        let typed = typed.collect::<Vec<_>>().join(&b"; "[..]);
+        let cookie = cookies::header(typed, jar.as_deref().unwrap_or_default(), &url);
+        if let Some(value) = HeaderValue::from_bytes(&cookie).ok().filter(|_| !cookie.is_empty()) {
+            builder = builder.header(header::COOKIE, value);
         }
         if !headers.iter().any(|(name, _)| *name == header::ACCEPT) {
             builder = builder.header(header::ACCEPT, "*/*");
@@ -190,6 +204,14 @@ fn run(request: Prepared, start: Instant) -> Result<Reply, Problem> {
         };
         let response = result.map_err(|e| explain(&e, request.timeout))?;
         let status = response.status();
+        if let Some(jar) = &mut jar {
+            for value in response.headers().get_all(header::SET_COOKIE) {
+                if let Some(cookie) = cookies::parse(&String::from_utf8_lossy(value.as_bytes()), &url) {
+                    cookies::store(jar, cookie.clone());
+                    received.push(cookie);
+                }
+            }
+        }
         let target = matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308)
             .then(|| response.headers().get(header::LOCATION))
             .flatten()
@@ -267,7 +289,9 @@ fn run(request: Prepared, start: Instant) -> Result<Reply, Problem> {
         .map(super::json::pretty);
     let lang = if pretty.is_some() || kind.contains("json") {
         Lang::Json
-    } else if kind.contains("xml") || kind.contains("html") || text.as_deref().is_some_and(|t| t.trim_start().starts_with('<')) {
+    } else if kind.contains("html") {
+        Lang::Html
+    } else if kind.contains("xml") || text.as_deref().is_some_and(|t| t.trim_start().starts_with('<')) {
         Lang::Xml
     } else {
         Lang::Text
@@ -283,6 +307,7 @@ fn run(request: Prepared, start: Instant) -> Result<Reply, Problem> {
         wire,
         first_byte,
         total,
+        cookies: received,
         final_url: (redirects > 0).then(|| url.to_string()),
         cut,
     })
@@ -356,7 +381,7 @@ fn explain(error: &ureq::Error, timeout: u32) -> Problem {
         return (format!("Chứng chỉ SSL của máy chủ không được tin cậy ({text})."), true);
     }
     plain(match error {
-        ureq::Error::Timeout(_) => format!("Quá thời gian chờ ({timeout} giây). Có thể tăng trong mục Tuỳ chọn."),
+        ureq::Error::Timeout(_) => format!("Quá thời gian chờ ({timeout} giây). Có thể tăng trong mục Settings."),
         ureq::Error::HostNotFound => "Không tìm thấy tên miền. Kiểm tra lại địa chỉ hoặc mạng.".into(),
         ureq::Error::ConnectionFailed => "Không kết nối được tới máy chủ.".into(),
         ureq::Error::Io(e) if lower.contains("corrupt message") || lower.contains("invalidcontenttype") => {
@@ -502,6 +527,23 @@ mod tests {
         assert!(failure.text.contains("từ chối"), "{}", failure.text);
         request.url = "ftp://x".into();
         assert!(call(&request).is_err());
+    }
+
+    #[test]
+    fn cookies_survive_redirects_and_can_be_switched_off() {
+        let (base, handle) = server(vec![
+            answer("302 Found\r\nLocation: /home\r\nSet-Cookie: sid=abc; Path=/; HttpOnly", b""),
+            answer("200 OK\r\nSet-Cookie: x=1", b"ok"),
+            answer("200 OK\r\nSet-Cookie: x=1", b"ok"),
+        ]);
+        let mut request = Saved { url: format!("{base}/login"), headers: vec![Pair::new("Cookie", "a=1")], ..Default::default() };
+        let reply = call(&request).unwrap_or_else(|e| panic!("{}", e.text));
+        assert_eq!(reply.cookies.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["sid", "x"]);
+        request.no_cookies = true;
+        assert!(call(&request).unwrap_or_else(|e| panic!("{}", e.text)).cookies.is_empty());
+        let got = handle.join().unwrap();
+        assert!(got[0].contains("cookie: a=1\r\n"), "{}", got[0]);
+        assert!(got[1].contains("cookie: a=1; sid=abc\r\n"), "{}", got[1]);
     }
 
     /// Real network: `cargo test api::http -- --ignored`.

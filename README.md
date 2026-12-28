@@ -85,11 +85,14 @@ Open the database icon in the sidebar or press **Ctrl+2** on Windows or **Cmd+2*
 
 Open the API icon in the sidebar or press **Ctrl+4** on Windows or **Cmd+4** on macOS.
 
-- Press **Ctrl+O** or paste into the address bar to import cURL copied from a browser, Postman, or API docs (bash, CMD, and PowerShell line continuations).
-- Edit query parameters, headers, authentication, and JSON, XML, text, form, multipart, or file bodies.
-- Send with **Ctrl+Enter**. Responses show status, time, and size, with JSON formatting, search, copy, and save.
-- Copy any request as cURL for bash or CMD.
-- Reuse values such as `{{baseUrl}}` with shared variables. Requests, folders, and recent history save automatically in `api.json` in the app data folder. That file is not encrypted, so tokens you enter are stored as plain text.
+- Press **Ctrl+O** to import cURL (bash, CMD, or PowerShell line continuations) or a Postman collection or environment file. cURL can also be pasted straight into the address bar. Export any folder as a Postman v2.1 collection.
+- Edit query parameters, headers, authentication, and JSON, XML, HTML, text, form-data, urlencoded, binary, or GraphQL bodies. Tables have descriptions and bulk editing.
+- Organize requests in nested folders by dragging them.
+- Send with **Ctrl+Enter**. Responses show status, time, size, cookies, and headers, with JSON formatting, search, copy, and save.
+- Add tests for status, time, headers, and JSON values, and save values such as a login token into variables for the next request. Postman scripts are not run.
+- Switch environments, reuse values such as `{{baseUrl}}`, and generate `{{$guid}}` or `{{$timestamp}}`.
+- Copy any request as cURL, Python, or JavaScript.
+- Everything saves automatically in `api.json` in the app data folder. That file and exported collections are not encrypted, so tokens you enter are stored as plain text.
 
 ## SSH and SFTP
 

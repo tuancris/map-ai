@@ -4423,7 +4423,7 @@ impl eframe::App for MapAi {
     #[cfg(any(target_os = "macos", windows))]
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
         // Dev builds only: scripted pointer input for screenshots,
-        // MAPAI_POINTER="frame:x:y:action;…" (action = move | click | right).
+        // MAPAI_POINTER="frame:x:y:action;…" (action = move | click | right | down | up).
         #[cfg(debug_assertions)]
         if let Ok(script) = std::env::var("MAPAI_POINTER") {
             let frame = ctx.cumulative_frame_nr();
@@ -4462,6 +4462,10 @@ impl eframe::App for MapAi {
                     "right" => Some(egui::PointerButton::Secondary),
                     _ => None,
                 };
+                if matches!(parts[3], "down" | "up") {
+                    let pressed = parts[3] == "down";
+                    input.events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+                }
                 if let Some(button) = button {
                     for pressed in [true, false] {
                         input.events.push(egui::Event::PointerButton { pos, button, pressed, modifiers: egui::Modifiers::NONE });
