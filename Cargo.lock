@@ -2598,7 +2598,7 @@ dependencies = [
 
 [[package]]
 name = "mach"
-version = "0.6.38"
+version = "0.6.39"
 dependencies = [
  "alacritty_terminal",
  "arboard",
@@ -2607,6 +2607,8 @@ dependencies = [
  "bytes",
  "chacha20poly1305",
  "eframe",
+ "encoding_rs",
+ "flate2",
  "futures-util",
  "getrandom 0.2.17",
  "image",
@@ -2638,6 +2640,7 @@ dependencies = [
  "tokio-tungstenite",
  "tokio-util",
  "ureq",
+ "url",
  "webpki-roots",
  "windows-sys 0.59.0",
  "zeroize",

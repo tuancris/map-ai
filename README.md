@@ -22,6 +22,7 @@ Map AI was measured on Windows x64 with a fresh profile and no agent session run
 - **Work with multiple AI agents.** Switch providers in the same conversation and carry recent context forward. Each chat keeps its project folder, provider, account profile, and session context.
 - **Manage servers.** Open SSH terminals and transfer files over SFTP without leaving the workspace. Saved connections support SSH keys, agent authentication, or passwords.
 - **Work with databases.** Browse schemas, run SQL, inspect and edit rows, and export results. Connect directly or through an SSH tunnel, with read-only access and confirmation before writes on configured production connections.
+- **Try HTTP APIs.** Paste a cURL command to create a request, send it, read the formatted response, and copy the request back out as cURL.
 - **Continue from your phone.** Pair the Android companion with your desktop over Tailscale to follow and continue AI conversations.
 
 ## Download
@@ -79,6 +80,16 @@ Open the database icon in the sidebar or press **Ctrl+2** on Windows or **Cmd+2*
 | Find database object | Cmd+O | Ctrl+N |
 | Format SQL | Option+Cmd+L | Ctrl+Alt+L |
 | Show all shortcuts | Shift+Cmd+/ | F1 |
+
+## API workspace
+
+Open the API icon in the sidebar or press **Ctrl+4** on Windows or **Cmd+4** on macOS.
+
+- Press **Ctrl+O** or paste into the address bar to import cURL copied from a browser, Postman, or API docs (bash, CMD, and PowerShell line continuations).
+- Edit query parameters, headers, authentication, and JSON, XML, text, form, multipart, or file bodies.
+- Send with **Ctrl+Enter**. Responses show status, time, and size, with JSON formatting, search, copy, and save.
+- Copy any request as cURL for bash or CMD.
+- Reuse values such as `{{baseUrl}}` with shared variables. Requests, folders, and recent history save automatically in `api.json` in the app data folder. That file is not encrypted, so tokens you enter are stored as plain text.
 
 ## SSH and SFTP
 

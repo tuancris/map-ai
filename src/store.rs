@@ -14,7 +14,7 @@ pub struct State {
     pub active: Option<u64>,
     pub next_chat_id: u64,
     pub appearance: crate::design::Appearance,
-    /// Workspace shown when the app last closed: "chat", "db" or "ssh".
+    /// Workspace shown when the app last closed: "chat", "db", "ssh" or "api".
     pub workspace: String,
     isolated_agent_history: bool,
     pub profiles: Vec<(Provider, String)>,

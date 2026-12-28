@@ -1,5 +1,6 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 mod acp;
+mod api;
 mod db;
 mod design;
 mod diff_view;
@@ -164,12 +165,13 @@ struct PendingRevert {
     deletes_file: bool,
 }
 
-/// Which workspace fills the window: agent chats, database or SSH.
+/// Which workspace fills the window: agent chats, database, SSH or API client.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Mode {
     Chat,
     Db,
     Ssh,
+    Api,
 }
 
 impl Mode {
@@ -178,7 +180,13 @@ impl Mode {
             Mode::Chat => "Trò chuyện",
             Mode::Db => "Database",
             Mode::Ssh => "SSH",
+            Mode::Api => "API",
         }
+    }
+
+    /// One shared workspace: shown by a single window at a time.
+    fn is_shared(self) -> bool {
+        self != Mode::Chat
     }
 }
 
@@ -236,6 +244,8 @@ struct MapAi {
     ssh: Option<ssh::Workspace>,
     /// Database workspace, created on first open and kept like SSH.
     db: Option<db::Workspace>,
+    /// API client, created on first open and kept like SSH.
+    api: Option<api::Workspace>,
     /// Saved SSH servers and databases offered to agents (None if the local port failed).
     tools: Option<Arc<tools::Hub>>,
     icon: egui::TextureHandle,
@@ -324,6 +334,7 @@ impl MapAi {
             pending_window_actions: Vec::new(),
             ssh: None,
             db: None,
+            api: None,
             icon: ctx.load_texture("map-ai", icon, egui::TextureOptions::LINEAR),
             composing_ime: false,
             state,
@@ -370,7 +381,16 @@ impl MapAi {
         match app.state.workspace.as_str() {
             "db" => app.switch_to_db(ctx),
             "ssh" => app.switch_to_ssh(),
+            "api" => app.switch_to_api(),
             _ => {}
+        }
+        // Dev builds only: open the API screen with sample requests for screenshots.
+        #[cfg(debug_assertions)]
+        if let Ok(spec) = std::env::var("MAPAI_START_API") {
+            app.switch_to_api();
+            if let Some(api) = app.api.as_mut() {
+                api.debug_start(&spec, ctx);
+            }
         }
         // Dev builds only: open the SSH screen in a given state for screenshots.
         #[cfg(debug_assertions)]
@@ -1665,6 +1685,17 @@ impl MapAi {
         self.mode = Mode::Db;
     }
 
+    fn ensure_api(&mut self) {
+        if self.api.is_none() {
+            self.api = Some(api::Workspace::new(&self.root));
+        }
+    }
+
+    fn switch_to_api(&mut self) {
+        self.ensure_api();
+        self.mode = Mode::Api;
+    }
+
     /// All currently open windows as `(viewport_id, mode, active_chat)`.
     fn all_windows(&self) -> Vec<(egui::ViewportId, Mode, Option<u64>)> {
         let mut list = Vec::with_capacity(self.windows.len() + 2);
@@ -1720,6 +1751,8 @@ impl MapAi {
             Mode::Db
         } else if !self.is_mode_open(Mode::Ssh) {
             Mode::Ssh
+        } else if !self.is_mode_open(Mode::Api) {
+            Mode::Api
         } else {
             Mode::Chat
         }
@@ -1729,6 +1762,7 @@ impl MapAi {
         match mode {
             Mode::Db => "Map AI · Database".into(),
             Mode::Ssh => "Map AI · SSH".into(),
+            Mode::Api => "Map AI · API".into(),
             Mode::Chat => {
                 if self.count_mode(Mode::Chat) > 1 {
                     if let Some(title) = active_chat
@@ -1745,9 +1779,9 @@ impl MapAi {
     }
 
     fn open_window(&mut self, mode: Mode, chat: Option<u64>, ctx: &egui::Context) -> egui::ViewportId {
-        // Database and SSH each hold one shared workspace, so focus the window
+        // Database, SSH and API each hold one shared workspace, so focus the window
         // already showing it instead of duplicating it.
-        if matches!(mode, Mode::Db | Mode::Ssh) {
+        if mode.is_shared() {
             if let Some(existing) = self.window_with_mode(mode) {
                 ctx.send_viewport_cmd_to(existing, egui::ViewportCommand::Minimized(false));
                 ctx.send_viewport_cmd_to(existing, egui::ViewportCommand::Focus);
@@ -1757,6 +1791,7 @@ impl MapAi {
         match mode {
             Mode::Db => self.ensure_db(ctx),
             Mode::Ssh => self.ensure_ssh(),
+            Mode::Api => self.ensure_api(),
             Mode::Chat => {}
         }
         let id = self.next_window_id;
@@ -1787,6 +1822,7 @@ impl MapAi {
         match mode {
             Mode::Db => self.ensure_db(ctx),
             Mode::Ssh => self.ensure_ssh(),
+            Mode::Api => self.ensure_api(),
             Mode::Chat => {}
         }
         if requester == egui::ViewportId::ROOT {
@@ -1812,7 +1848,7 @@ impl MapAi {
             return;
         }
         let current_vp = ctx.viewport_id();
-        if matches!(mode, Mode::Db | Mode::Ssh) {
+        if mode.is_shared() {
             if let Some(other_vp) = self.other_window_with_mode(current_vp, mode) {
                 self.pending_window_actions.push(WindowAction::Focus(other_vp));
                 return;
@@ -1822,6 +1858,7 @@ impl MapAi {
             Mode::Chat => self.mode = Mode::Chat,
             Mode::Db => self.switch_to_db(ctx),
             Mode::Ssh => self.switch_to_ssh(),
+            Mode::Api => self.switch_to_api(),
         }
     }
 
@@ -1890,6 +1927,7 @@ impl MapAi {
             Mode::Chat => "chat",
             Mode::Db => "db",
             Mode::Ssh => "ssh",
+            Mode::Api => "api",
         };
         if self.state.workspace != workspace {
             self.state.workspace = workspace.to_owned();
@@ -1903,6 +1941,7 @@ impl MapAi {
         let current_vp = ui.ctx().viewport_id();
         let live = self.ssh.as_ref().map_or(0, |ssh| ssh.live_sessions());
         let db_busy = self.db.as_ref().is_some_and(|db| db.running() > 0);
+        let api_busy = self.api.as_ref().is_some_and(|api| api.running());
         let chats_running = !self.runners.is_empty();
         egui::SidePanel::left(scoped_id(ui.ctx(), "rail"))
             .exact_width(56.0)
@@ -1924,6 +1963,7 @@ impl MapAi {
                         (Mode::Chat, design::Icon::Chat, "Trò chuyện với agent  ⌘1", chats_running),
                         (Mode::Db, design::Icon::Database, "Database  ⌘2", db_busy),
                         (Mode::Ssh, design::Icon::Terminal, "SSH · terminal và tệp  ⌘3", live > 0),
+                        (Mode::Api, design::Icon::Api, "API · gọi thử và tạo cURL  ⌘4", api_busy),
                     ] {
                         let other_vp = self.other_window_with_mode(current_vp, mode);
                         let selected = self.mode == mode;
@@ -1933,7 +1973,7 @@ impl MapAi {
                         } else {
                             tip.to_owned()
                         };
-                        let full_tip = if open_elsewhere && matches!(mode, Mode::Db | Mode::Ssh) {
+                        let full_tip = if open_elsewhere && mode.is_shared() {
                             format!("{base_tip}\nĐang mở ở cửa sổ khác · bấm để chuyển tới (chuột phải để chuyển về đây)")
                         } else {
                             format!("{base_tip}\nChuột phải hoặc bấm giữa để mở ở cửa sổ mới")
@@ -1990,7 +2030,7 @@ impl MapAi {
                         }
                         response.context_menu(|ui| {
                             ui.set_min_width(210.0);
-                            if matches!(mode, Mode::Db | Mode::Ssh) {
+                            if mode.is_shared() {
                                 if let Some(target_vp) = other_vp {
                                     if ui
                                         .add(design::quiet(format!("Chuyển tới cửa sổ {}", mode.label())))
@@ -2059,8 +2099,8 @@ impl MapAi {
                     }
                     response.context_menu(|ui| {
                         ui.set_min_width(210.0);
-                        for mode in [Mode::Chat, Mode::Db, Mode::Ssh] {
-                            let label = if matches!(mode, Mode::Db | Mode::Ssh) && self.is_mode_open(mode) {
+                        for mode in [Mode::Chat, Mode::Db, Mode::Ssh, Mode::Api] {
+                            let label = if mode.is_shared() && self.is_mode_open(mode) {
                                 format!("Chuyển tới cửa sổ {}", mode.label())
                             } else {
                                 format!("Mở {} ở cửa sổ mới", mode.label())
@@ -2143,6 +2183,47 @@ impl MapAi {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 if let (Some(db), Some(ssh)) = (self.db.as_mut(), self.ssh.as_mut()) {
                     db.sidebar(ui, ssh);
+                }
+                ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    if design::nav_row(ui, design::Icon::Settings, "Cài đặt", self.updater.available())
+                        .clicked()
+                    {
+                        self.settings_section = Some(SettingsSection::Appearance);
+                        self.modal_owner = ui.ctx().viewport_id();
+                    }
+                    ui.add_space(6.0);
+                    design::divider(ui);
+                    ui.add_space(4.0);
+                });
+            });
+        ui.set_style(content_style);
+    }
+
+    fn api_sidebar(&mut self, ui: &mut egui::Ui) {
+        let palette = design::colors(ui.ctx());
+        let max_width = (ui.available_width() - 536.0).max(190.0);
+        let content_style = ui.style().clone();
+        let widgets = &mut ui.visuals_mut().widgets;
+        widgets.hovered.fg_stroke = splitter_stroke(palette, true);
+        widgets.active.fg_stroke = splitter_stroke(palette, true);
+        widgets.noninteractive.bg_stroke = splitter_stroke(palette, false);
+        egui::SidePanel::left(scoped_id(ui.ctx(), "api-sidebar"))
+            .default_width(224.0)
+            .width_range(190.0..=max_width)
+            .resizable(true)
+            .show_separator_line(true)
+            .frame(Frame::new().fill(palette.side).inner_margin(Margin {
+                left: 12,
+                right: 12,
+                top: 15,
+                bottom: 12,
+            }))
+            .show_inside(ui, |ui| {
+                ui.set_style(content_style.clone());
+                ui.spacing_mut().item_spacing.y = 2.0;
+                if let Some(api) = self.api.as_mut() {
+                    api.sidebar(ui);
                 }
                 ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
@@ -4213,7 +4294,7 @@ impl MapAi {
         if ctx.input(|i| i.focused) {
             self.last_focused = vp;
         }
-        // ⌘1 / ⌘2 / ⌘3 (Ctrl on Windows) switch between chat, database and SSH;
+        // ⌘1 … ⌘4 (Ctrl on Windows) switch between chat, database, SSH and API;
         // ⌘⇧N / Ctrl+Shift+N opens a new window.
         if ctx.input_mut(|i| {
             i.consume_key(
@@ -4231,6 +4312,9 @@ impl MapAi {
         }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Num3)) {
             self.switch_current_mode(Mode::Ssh, ctx);
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Num4)) {
+            self.switch_current_mode(Mode::Api, ctx);
         }
         // Secondary windows bypass eframe::App::raw_input_hook, so handle image paste here.
         #[cfg(any(target_os = "macos", windows))]
@@ -4289,6 +4373,12 @@ impl MapAi {
                         self.db_sidebar(ui);
                         if let (Some(db), Some(ssh)) = (self.db.as_mut(), self.ssh.as_mut()) {
                             db.show(ui, ctx, ssh);
+                        }
+                    }
+                    Mode::Api => {
+                        self.api_sidebar(ui);
+                        if let Some(api) = self.api.as_mut() {
+                            api.show(ui, ctx);
                         }
                     }
                 }
@@ -4429,6 +4519,9 @@ impl eframe::App for MapAi {
         if let Some(db) = self.db.as_mut() {
             db.save_session();
         }
+        if let Some(api) = self.api.as_mut() {
+            api.save();
+        }
         self.remember_mode();
         if let Some(ssh) = self.ssh.as_mut() {
             ssh.shutdown();
@@ -4457,6 +4550,9 @@ impl eframe::App for MapAi {
             if let (Some(db), Some(ssh)) = (self.db.as_mut(), self.ssh.as_mut()) {
                 db.poll(ssh);
             }
+        }
+        if let Some(api) = self.api.as_mut() {
+            api.poll(ctx);
         }
         debug_screenshot(ctx);
         self.remote_commands(ctx);
@@ -5369,7 +5465,7 @@ mod multi_window_tests {
     }
 
     #[test]
-    fn smart_new_window_opens_db_then_ssh_then_chat_and_shares_state() {
+    fn smart_new_window_opens_db_ssh_api_then_chat_and_shares_state() {
         let (ctx, mut app, root) = test_app("mw-smart");
         assert_eq!(app.mode, Mode::Chat);
         assert_eq!(app.next_new_window_mode(), Mode::Db);
@@ -5384,19 +5480,24 @@ mod multi_window_tests {
         assert_eq!(app.open_window(Mode::Db, None, &ctx), db_vp);
         assert_eq!(app.windows.len(), 1);
 
-        // Next smart window picks SSH, then Chat (multiple chat windows allowed).
+        // Next smart window picks SSH, API, then Chat (multiple chat windows allowed).
         assert_eq!(app.next_new_window_mode(), Mode::Ssh);
         let ssh_vp = app.open_window(app.next_new_window_mode(), None, &ctx);
         assert_eq!(app.windows.len(), 2);
         assert_eq!(app.open_window(Mode::Ssh, None, &ctx), ssh_vp);
+
+        assert_eq!(app.next_new_window_mode(), Mode::Api);
+        let api_vp = app.open_window(app.next_new_window_mode(), None, &ctx);
+        assert_eq!(app.open_window(Mode::Api, None, &ctx), api_vp);
+        assert!(app.api.is_some());
 
         assert_eq!(app.next_new_window_mode(), Mode::Chat);
         app.new_chat(Provider::Codex, String::new(), None);
         let second_chat = app.state.active.unwrap();
         let chat_vp = app.open_window(Mode::Chat, Some(second_chat), &ctx);
         assert_ne!(chat_vp, egui::ViewportId::ROOT);
-        assert_eq!(app.windows.len(), 3);
-        assert_eq!(app.windows[2].active_chat, Some(second_chat));
+        assert_eq!(app.windows.len(), 4);
+        assert_eq!(app.windows[3].active_chat, Some(second_chat));
 
         let _ = std::fs::remove_dir_all(root);
     }

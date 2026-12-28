@@ -1,6 +1,6 @@
 [package]
 name = "mach"
-version = "0.6.38"
+version = "0.6.39"
 edition = "2021"
 rust-version = "1.89"
 license = "MIT"
@@ -44,6 +44,10 @@ qrcode = { version = "0.14", default-features = false }
 sqlparser = { version = "0.64", default-features = false, features = ["std"] }
 # HTTPS for the free Kilo agent and the GitHub release check (rustls + ring, no aws-lc).
 ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "json"] }
+# API workspace: URL parsing, response charsets and compression (all already in the tree).
+url = "2"
+encoding_rs = "0.8"
+flate2 = "1"
 
 [profile.release]
 strip = true

@@ -320,6 +320,8 @@ pub enum Icon {
     NewWindow,
     Back,
     Forward,
+    /// Request out, response back, with the letters API in between.
+    Api,
 }
 
 /// Paints `icon` centred in `rect`.
@@ -636,6 +638,14 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
         }
         Icon::Forward => {
             painter.line(vec![p(-2.5, -5.0), p(2.5, 0.0), p(-2.5, 5.0)], pen);
+        }
+        Icon::Api => {
+            let pen = Stroke::new(1.35 * s.max(0.85), color);
+            painter.line_segment([p(-7.2, -6.6), p(6.8, -6.6)], pen);
+            painter.line(vec![p(4.4, -9.0), p(7.0, -6.6), p(4.4, -4.2)], pen);
+            painter.line_segment([p(7.2, 6.6), p(-6.8, 6.6)], pen);
+            painter.line(vec![p(-4.4, 4.2), p(-7.0, 6.6), p(-4.4, 9.0)], pen);
+            painter.text(c, Align2::CENTER_CENTER, "API", bold_font(8.4 * s), color);
         }
         Icon::Pin => {
             // Classic push pin, tilted 45° with the head to the upper right.
