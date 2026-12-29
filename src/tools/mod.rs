@@ -608,7 +608,6 @@ mod tests {
             fallback_prompt: String::new(),
             images: Vec::new(),
             track_changes: false,
-            private_claude: provider == crate::provider::Provider::Claude,
             tools: Some(access),
         };
         let mut answer = String::new();

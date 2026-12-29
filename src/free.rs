@@ -958,7 +958,6 @@ mod tests {
             fallback_prompt: "Create a file named hello.txt containing exactly: xin chao".into(),
             images: Vec::new(),
             track_changes: false,
-            private_claude: false,
             tools: None,
         };
         let stop = AtomicBool::new(false);

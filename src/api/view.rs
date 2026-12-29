@@ -801,25 +801,16 @@ fn replied(ui: &mut egui::Ui, id: u64, exchange: &mut Exchange) -> (Option<Strin
             pill(ui, format!("{} {}", reply.status, reply.reason).trim(), status_color(ui.ctx(), reply.status));
         });
     });
-    if matches!(tab, ReplyTab::Body | ReplyTab::Headers) {
+    if *tab == ReplyTab::Body {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
-            if *tab == ReplyTab::Body && reply.pretty.is_some() {
+            if reply.pretty.is_some() {
                 if let Some(choice) = section_tabs(ui, &[(false, "Pretty", String::new()), (true, "Raw", String::new())], *raw) {
                     *raw = choice;
                 }
             }
-            if *tab == ReplyTab::Body {
-                ui.label(design::caption(reply.lang.label()));
-            }
+            ui.label(design::caption(reply.lang.label()));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if *tab == ReplyTab::Headers {
-                    if design::icon_button(ui, Icon::Copy, "Copy headers", true).clicked() {
-                        ui.ctx().copy_text(reply.headers.iter().map(|(k, v)| format!("{k}: {v}\n")).collect());
-                        copied = true;
-                    }
-                    return;
-                }
                 if design::icon_button(ui, Icon::Copy, "Copy nội dung", searchable).clicked() {
                     ui.ctx().copy_text(text.unwrap_or_default().to_owned());
                     copied = true;
@@ -843,24 +834,12 @@ fn replied(ui: &mut egui::Ui, id: u64, exchange: &mut Exchange) -> (Option<Strin
             return (save, copied);
         }
         ReplyTab::Cookies => {
-            cookie_list(ui, id, reply);
-            return (save, copied);
+            return (save, cookie_list(ui, id, reply));
         }
         _ => {}
     }
     if *tab == ReplyTab::Headers {
-        egui::ScrollArea::vertical().id_salt(("api-reply-headers", id)).auto_shrink([false, false]).show(ui, |ui| {
-            egui::Grid::new(("api-reply-grid", id)).num_columns(2).spacing(vec2(18.0, 6.0)).show(ui, |ui| {
-                for (key, value) in &reply.headers {
-                    ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
-                        ui.label(RichText::new(key).font(FontId::monospace(12.5)).color(palette.muted));
-                    });
-                    ui.add(egui::Label::new(RichText::new(value).font(FontId::monospace(12.5))).wrap());
-                    ui.end_row();
-                }
-            });
-        });
-        return (save, copied);
+        return (save, header_list(ui, id, reply));
     }
     let Some(text) = text else {
         ui.add_space(6.0);
@@ -913,27 +892,54 @@ fn test_results(ui: &mut egui::Ui, id: u64, outcomes: &[Outcome]) {
     });
 }
 
-fn cookie_list(ui: &mut egui::Ui, id: u64, reply: &Reply) {
-    let palette = design::colors(ui.ctx());
+/// True when something was copied.
+fn header_list(ui: &mut egui::Ui, id: u64, reply: &Reply) -> bool {
+    if reply.headers.is_empty() {
+        ui.add_space(6.0);
+        ui.label(design::note("Máy chủ không gửi header nào."));
+        return false;
+    }
+    let rows: Vec<Vec<&str>> = reply.headers.iter().map(|(key, value)| vec![key.as_str(), value.as_str()]).collect();
+    ui.add_space(4.0);
+    let copy = egui::ScrollArea::vertical()
+        .id_salt(("api-reply-headers", id))
+        .auto_shrink([false, false])
+        .show(ui, |ui| table::listing(ui, &["Key", "Value"], &[0.4], &rows))
+        .inner;
+    let text = match copy {
+        Some(table::Copy::All) => reply.headers.iter().map(|(key, value)| format!("{key}: {value}\n")).collect(),
+        Some(table::Copy::Row(at)) => reply.headers[at].1.clone(),
+        None => return false,
+    };
+    ui.ctx().copy_text(text);
+    true
+}
+
+/// True when something was copied.
+fn cookie_list(ui: &mut egui::Ui, id: u64, reply: &Reply) -> bool {
     if reply.cookies.is_empty() {
         ui.add_space(6.0);
         ui.label(design::note("Máy chủ không gửi cookie nào trong lần gọi này."));
-        return;
+        return false;
     }
-    egui::ScrollArea::both().id_salt(("api-reply-cookies", id)).auto_shrink([false, false]).show(ui, |ui| {
-        egui::Grid::new(("api-cookie-grid", id)).num_columns(4).spacing(vec2(20.0, 6.0)).show(ui, |ui| {
-            for head in ["Name", "Value", "Domain", "Path"] {
-                ui.label(design::medium(head, 12.0).color(palette.muted));
-            }
-            ui.end_row();
-            for cookie in &reply.cookies {
-                for text in [&cookie.name, &cookie.value, &cookie.domain, &cookie.path] {
-                    ui.label(RichText::new(text).font(FontId::monospace(12.5)));
-                }
-                ui.end_row();
-            }
-        });
-    });
+    let rows: Vec<Vec<&str>> = reply
+        .cookies
+        .iter()
+        .map(|c| vec![c.name.as_str(), c.value.as_str(), c.domain.as_str(), c.path.as_str()])
+        .collect();
+    ui.add_space(4.0);
+    let copy = egui::ScrollArea::vertical()
+        .id_salt(("api-reply-cookies", id))
+        .auto_shrink([false, false])
+        .show(ui, |ui| table::listing(ui, &["Name", "Value", "Domain", "Path"], &[0.25, 0.4, 0.2], &rows))
+        .inner;
+    let text = match copy {
+        Some(table::Copy::All) => reply.cookies.iter().map(|c| format!("{}={}", c.name, c.value)).collect::<Vec<_>>().join("; "),
+        Some(table::Copy::Row(at)) => reply.cookies[at].value.clone(),
+        None => return false,
+    };
+    ui.ctx().copy_text(text);
+    true
 }
 
 /// True when the bar should close.

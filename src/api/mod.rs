@@ -1715,6 +1715,32 @@ mod tests {
     }
 
     #[test]
+    fn response_headers_line_up_with_their_values() {
+        let (ctx, mut api, root) = workspace("headers");
+        api.import("curl https://x.vn/a").unwrap();
+        let id = api.library.active.unwrap();
+        let long = "a".repeat(400);
+        let mut reply = reply("x".into());
+        reply.headers = [("server", "IIS"), ("x-long", long.as_str()), ("date", "Mon")].map(|(k, v)| (k.into(), v.into())).to_vec();
+        api.exchanges.insert(id, Exchange { result: Some(Ok(reply)), tab: ReplyTab::Headers, ..Default::default() });
+        frame(&ctx, &mut api, vec![]);
+        let output = frame(&ctx, &mut api, vec![]);
+        let place = |text: &str| {
+            let found = output.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == text => Some(t.visual_bounding_rect()),
+                _ => None,
+            });
+            found.unwrap_or_else(|| panic!("{text}"))
+        };
+        for (key, value) in [("server", "IIS"), ("x-long", long.as_str()), ("date", "Mon")] {
+            assert!((place(key).top() - place(value).top()).abs() < 4.0, "{key}");
+            assert!((place(value).left() - place("IIS").left()).abs() < 3.0, "{key}");
+        }
+        assert!(place("date").top() > place(&long).bottom() && place(&long).right() < 1080.0);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn dragging_a_request_moves_it_into_a_folder_and_back_out() {
         let (ctx, mut api, root) = workspace("drag");
         api.act(Act::NewFolder(None), &ctx);

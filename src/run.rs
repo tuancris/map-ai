@@ -14,6 +14,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Turn status after the user pressed Stop, and while a turn runs.
+pub const STOPPED: &str = "Đã dừng lượt chạy.";
+pub const RUNNING: &str = "Đang chạy";
 const POLL: Duration = Duration::from_millis(40);
 const LINE_LIMIT: usize = 2 * 1024 * 1024;
 
@@ -35,7 +38,6 @@ pub struct Request {
     pub fallback_prompt: String,
     pub images: Vec<PathBuf>,
     pub track_changes: bool,
-    pub private_claude: bool,
     /// Saved SSH servers / databases as MCP tools for this chat's agent.
     pub tools: Option<crate::tools::Access>,
 }
@@ -192,13 +194,16 @@ fn execute(req: Request, stop: &AtomicBool, mut emit: impl FnMut(Update)) -> Res
             Ok(()) => return Ok(()),
             Err(Some(error)) => return Err(error),
             // This CLI build has no usable ACP server; nothing was sent yet.
-            Err(None) if stop.load(Ordering::Acquire) => return Err("Đã dừng lượt chạy.".into()),
+            Err(None) if stop.load(Ordering::Acquire) => return Err(STOPPED.into()),
             Err(None) if !req.images.is_empty() => return Err(format!(
                 "Không mở được kết nối gửi ảnh của {}. Hãy kiểm tra hoặc cập nhật CLI rồi thử lại.",
                 provider.label()
             )),
             Err(None) => {}
         }
+    }
+    if let Some(id) = &req.session {
+        wait_closed(id);
     }
     let command = cli_command(&req, &bin).map_err(|error| error.to_string())?;
     let stdin = if provider == Provider::Claude {
@@ -234,22 +239,32 @@ fn execute(req: Request, stop: &AtomicBool, mut emit: impl FnMut(Update)) -> Res
     let mut pipes_closed = false;
     let mut result_at: Option<Instant> = None;
     let mut usage_reported = false;
+    let mut session = req.session.clone();
     loop {
         if stop.load(Ordering::Acquire) {
             terminate(&mut child);
-            return Err("Đã dừng lượt chạy.".into());
+            return Err(STOPPED.into());
         }
         // The final result is complete; do not make the user wait for CLI teardown
         // (measured 0.3–1.4 s). The child is reaped off the turn's thread.
         if exited.is_none() && result_at.is_some_and(|at| at.elapsed() > Duration::from_millis(150))
         {
             let cleanup = provider == Provider::Grok;
+            if let Some(id) = &session {
+                CLOSING.lock().unwrap().push(id.clone());
+            }
             thread::spawn(move || {
                 if cleanup {
                     // Cursor leaves a per-workspace worker-server (~250 MB) in its group.
                     terminate(&mut child);
                 } else {
                     let _ = child.wait();
+                }
+                if let Some(id) = session {
+                    let mut closing = CLOSING.lock().unwrap();
+                    if let Some(index) = closing.iter().position(|open| *open == id) {
+                        closing.swap_remove(index);
+                    }
                 }
             });
             if !had_text {
@@ -277,6 +292,7 @@ fn execute(req: Request, stop: &AtomicBool, mut emit: impl FnMut(Update)) -> Res
                         }
                         for update in provider::parse(provider, &value, had_text) {
                             match &update {
+                                Update::Session(id) => session = Some(id.clone()),
                                 Update::Delta(text) => {
                                     had_text |= !text.trim().is_empty();
                                 }
@@ -318,6 +334,15 @@ fn execute(req: Request, stop: &AtomicBool, mut emit: impl FnMut(Update)) -> Res
                 terminate(&mut child);
             }
             if !status.success() || !had_text {
+                let missing = |text: &str| text.contains("No conversation found");
+                if provider == Provider::Claude
+                    && req.session.is_some()
+                    && !had_text
+                    && (missing(&last_stderr) || error.as_deref().is_some_and(missing))
+                {
+                    // The CLI cleans up old sessions by itself. Nothing was sent yet.
+                    return execute(req.restarted(), stop, emit);
+                }
                 let message = error
                     .or_else(|| (!last_stderr.is_empty()).then_some(last_stderr))
                     .unwrap_or_else(|| format!("Agent kết thúc ({status}) mà chưa trả lời."));
@@ -325,6 +350,25 @@ fn execute(req: Request, stop: &AtomicBool, mut emit: impl FnMut(Update)) -> Res
             }
             return error.map_or(Ok(()), |message| Err(turn_error(provider, &message)));
         }
+    }
+}
+
+impl Request {
+    /// The same turn in a new session that starts from the recent history.
+    fn restarted(mut self) -> Self {
+        self.session = None;
+        self.prompt = self.fallback_prompt.clone();
+        self
+    }
+}
+
+/// Sessions whose CLI already answered but may still be writing its last lines.
+static CLOSING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn wait_closed(id: &str) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && CLOSING.lock().unwrap().iter().any(|open| open == id) {
+        thread::sleep(POLL);
     }
 }
 
@@ -346,9 +390,6 @@ fn cli_command(req: &Request, bin: &Path) -> io::Result<Command> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     if provider == Provider::Claude {
-        if req.private_claude {
-            command.arg("--no-session-persistence");
-        }
         command.args(["--input-format", "stream-json"]);
         if let Some(tools) = &req.tools {
             command
@@ -403,6 +444,9 @@ pub fn prewarm_claude(req: Request) {
             }) {
                 return;
             }
+        }
+        if let Some(id) = &req.session {
+            wait_closed(id);
         }
         let Ok(child) = command.spawn() else { return };
         let old = SPARE.lock().unwrap().replace(Spare {
@@ -1231,7 +1275,7 @@ impl<'a> CodexServer<'a> {
             if self.stop.load(Ordering::Acquire) {
                 return Err(io::Error::new(
                     io::ErrorKind::Interrupted,
-                    "Đã dừng lượt chạy.",
+                    STOPPED,
                 ));
             }
             if deadline.is_some_and(|time| Instant::now() >= time) {
@@ -1277,8 +1321,12 @@ impl<'a> CodexServer<'a> {
     }
 
     fn request(&mut self, id: u64, method: &str, params: Value) -> io::Result<Value> {
+        self.request_within(id, method, params, Duration::from_secs(8))
+    }
+
+    fn request_within(&mut self, id: u64, method: &str, params: Value, limit: Duration) -> io::Result<Value> {
         self.send(json!({"id":id,"method":method,"params":params}))?;
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + limit;
         loop {
             let message = self.next(Some(deadline))?;
             if message["id"].as_u64() == Some(id) {
@@ -1350,24 +1398,33 @@ impl<'a> CodexServer<'a> {
             "approvalPolicy": "never",
             "sandbox": "danger-full-access"
         });
-        let method = if let Some(id) = &req.session {
+        let mut resumed = None;
+        if let Some(id) = &req.session {
+            let mut params = params.clone();
             params["threadId"] = json!(id);
             params["excludeTurns"] = json!(true);
-            "thread/resume"
-        } else {
-            params["serviceName"] = json!("map_ai");
-            params["ephemeral"] = json!(true);
-            "thread/start"
-        };
-        let thread = self.request(2, method, params)?;
-        if req.session.is_none() && thread["result"]["thread"]["ephemeral"] != true {
-            return Err(io::Error::other("Codex CLI chưa hỗ trợ phiên tạm. Hãy cập nhật CLI."));
+            // A long thread takes a while to load.
+            match self.request_within(2, "thread/resume", params, Duration::from_secs(30)) {
+                Ok(thread) => resumed = Some(thread),
+                Err(error) if self.stop.load(Ordering::Acquire) => return Err(error),
+                // The thread is gone. No turn has started, so use the history instead.
+                Err(_) => {}
+            }
         }
+        let continued = resumed.is_some();
+        let thread = match resumed {
+            Some(thread) => thread,
+            None => {
+                params["serviceName"] = json!("map_ai");
+                self.request(4, "thread/start", params)?
+            }
+        };
+        let prompt = if req.session.is_some() && !continued { &req.fallback_prompt } else { &req.prompt };
         let thread_id = thread["result"]["thread"]["id"]
             .as_str()
             .ok_or_else(|| io::Error::other("Codex không trả về mã phiên."))?;
         emit(Update::Session(thread_id.into()));
-        let mut input = vec![json!({"type":"text","text":req.prompt,"text_elements":[]})];
+        let mut input = vec![json!({"type":"text","text":prompt,"text_elements":[]})];
         input.extend(
             req.images
                 .iter()
@@ -1383,7 +1440,7 @@ impl<'a> CodexServer<'a> {
         self.send(json!({"id":3,"method":"turn/start","params":turn_params}))?;
 
         let mut text_items = HashSet::new();
-        let mut token_counter = crate::usage::CodexTokens::new(req.session.is_some());
+        let mut token_counter = crate::usage::CodexTokens::new(continued);
         let mut turn_id = None;
         let turn_start_deadline = Instant::now() + Duration::from_secs(30);
         loop {
@@ -1407,6 +1464,10 @@ impl<'a> CodexServer<'a> {
                 "thread/tokenUsage/updated" if event["turnId"].is_string() => {
                     if let Some(tokens) = token_counter.observe(&event["tokenUsage"]) {
                         emit(Update::Tokens(tokens));
+                    }
+                    let last = &event["tokenUsage"]["last"];
+                    if let (Some(input), Some(output)) = (last["inputTokens"].as_u64(), last["outputTokens"].as_u64()) {
+                        emit(Update::Context(input.saturating_add(output)));
                     }
                 }
                 "item/agentMessage/delta" => {
@@ -1460,7 +1521,7 @@ impl<'a> CodexServer<'a> {
                         Some("completed") if !text_items.is_empty() => Ok(()),
                         Some("interrupted") => Err(io::Error::new(
                             io::ErrorKind::Interrupted,
-                            "Đã dừng lượt chạy.",
+                            STOPPED,
                         )),
                         _ => Err(io::Error::other(
                             turn["error"]["message"]
@@ -1500,14 +1561,56 @@ impl Drop for CodexServer<'_> {
     }
 }
 
+/// Removes what Claude Code stored for one session, in every project folder.
+pub fn delete_claude_session(root: &Path, profile: &str, id: &str) -> io::Result<()> {
+    // The ID becomes part of a path that is deleted.
+    if id.len() < 32 || !id.bytes().all(|byte| byte.is_ascii_hexdigit() || byte == b'-') {
+        return Err(io::Error::other("Mã phiên Claude không hợp lệ."));
+    }
+    let home = if profile.is_empty() {
+        match env::var_os("CLAUDE_CONFIG_DIR") {
+            Some(dir) => PathBuf::from(dir),
+            None => crate::platform::home()
+                .ok_or_else(|| io::Error::other("Không tìm thấy thư mục người dùng."))?
+                .join(".claude"),
+        }
+    } else {
+        Provider::Claude.profile_path(root, profile)
+    };
+    let mut targets: Vec<PathBuf> = ["file-history", "session-env", "tasks"]
+        .iter()
+        .map(|folder| home.join(folder).join(id))
+        .collect();
+    targets.push(home.join("debug").join(format!("{id}.txt")));
+    for project in std::fs::read_dir(home.join("projects")).into_iter().flatten().flatten() {
+        targets.push(project.path().join(format!("{id}.jsonl")));
+        targets.push(project.path().join(id));
+    }
+    for target in targets {
+        let removed = if target.is_dir() {
+            std::fs::remove_dir_all(&target)
+        } else {
+            std::fs::remove_file(&target)
+        };
+        match removed {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 pub fn delete_codex_thread(root: &Path, profile: &str, thread: &str) -> io::Result<()> {
     let binary = Provider::Codex
         .find()
         .ok_or_else(|| io::Error::other("Chưa tìm thấy Codex CLI."))?;
     let stop = AtomicBool::new(false);
     let mut server = CodexServer::open(&binary, root, profile, None, None, &stop)?;
-    server.request(2, "thread/delete", json!({"threadId":thread}))?;
-    Ok(())
+    match server.request(2, "thread/delete", json!({"threadId":thread})) {
+        // Already deleted, for example from the Codex app.
+        Err(error) if !error.to_string().contains("no rollout found") => Err(error),
+        _ => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -1537,7 +1640,7 @@ mod tests {
         let stop = AtomicBool::new(false);
         execute(Request {
             provider: Provider::Codex, workspace: project.clone(), root: project.clone(),
-            profile: String::new(), model: ModelChoice::default(), session: None, track_changes: true, private_claude: false, images: Vec::new(), fallback_prompt: String::new(), tools: None,
+            profile: String::new(), model: ModelChoice::default(), session: None, track_changes: true, images: Vec::new(), fallback_prompt: String::new(), tools: None,
             prompt: "In this empty test workspace only, use terminal commands to create proof.txt containing exactly MACH-READY followed by a newline. Then use the terminal to read it back and report the result. Do not touch any other paths.".into(),
         }, &stop, |event| match event {
             Update::Delta(text) => answer.push_str(&text),
@@ -1564,7 +1667,6 @@ mod tests {
             model: ModelChoice::default(),
             session,
             track_changes,
-            private_claude: false,
             images: Vec::new(),
             fallback_prompt: String::new(),
             prompt: prompt.into(),
@@ -1603,6 +1705,99 @@ mod tests {
         )
         .expect("Claude resume");
         assert!(answer.contains("MAPAI-CLAUDE-READY"), "{answer}");
+    }
+
+    #[test]
+    fn deleting_a_claude_session_leaves_the_others() {
+        let root = env::temp_dir().join(format!("mapai-claude-delete-{}", std::process::id()));
+        let home = Provider::Claude.profile_path(&root, "phu");
+        let (id, other) = ("1e24c8a7-d3d1-406b-838a-6ab2514196fd", "2e24c8a7-d3d1-406b-838a-6ab2514196fd");
+        for id in [id, other] {
+            std::fs::create_dir_all(home.join("projects/p").join(id).join("tool-results")).unwrap();
+            std::fs::create_dir_all(home.join("file-history").join(id)).unwrap();
+            std::fs::write(home.join("projects/p").join(format!("{id}.jsonl")), "x").unwrap();
+        }
+        assert!(delete_claude_session(&root, "phu", "../../../../../../../../../../secret").is_err());
+        delete_claude_session(&root, "phu", id).unwrap();
+        delete_claude_session(&root, "phu", id).expect("already gone");
+        let names = |dir: &str| -> Vec<_> {
+            let mut names: Vec<_> = std::fs::read_dir(home.join(dir)).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+            names.sort();
+            names
+        };
+        assert_eq!(names("projects/p"), [other.to_owned(), format!("{other}.jsonl")]);
+        assert_eq!(names("file-history"), [other]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Continue, lose the session, stop mid-turn, delete: against the real CLI.
+    fn live_session(provider: Provider, model: &str) {
+        let project = env::temp_dir().join(format!("mapai-live-{}-{}", provider.executable(), std::process::id()));
+        fs_setup(&project);
+        let turn = |session: Option<String>, prompt: &str, fallback: &str, stop_early: bool| {
+            let stop = AtomicBool::new(false);
+            let (mut id, mut answer, mut context, mut tokens) = (None, String::new(), 0, 0);
+            let started = Instant::now();
+            let result = execute(
+                Request {
+                    provider, workspace: project.clone(), root: project.clone(), profile: String::new(),
+                    model: ModelChoice { model: model.into(), effort: String::new() },
+                    session, prompt: prompt.into(), fallback_prompt: fallback.into(),
+                    images: Vec::new(), track_changes: false, tools: None,
+                },
+                &stop,
+                |event| match event {
+                    Update::Session(new) => id = Some(new),
+                    Update::Delta(text) => {
+                        answer.push_str(&text);
+                        if stop_early { stop.store(true, Ordering::Release); }
+                    }
+                    Update::Context(n) => context = n,
+                    Update::Tokens(n) => tokens = n,
+                    _ => {}
+                },
+            );
+            eprintln!("{provider:?} {:.1}s context={context} tokens={tokens} {result:?} {answer:?}", started.elapsed().as_secs_f32());
+            (id.expect("session id"), answer, context, result)
+        };
+        let (first, _, context, result) = turn(None, "Remember the word MANGO-77. Do not use tools or save memories. Reply OK.", "", false);
+        result.unwrap();
+        assert!(context > 0);
+        // Immediately, like a queued message.
+        let (second, answer, _, result) = turn(Some(first.clone()), "Which word? Reply with it only.", "FALLBACK", false);
+        result.unwrap();
+        assert_eq!(first, second);
+        assert!(answer.contains("MANGO-77"));
+        let (_, _, _, result) = turn(Some(first.clone()), "Count from 1 to 300 in words. No tools.", "FALLBACK", true);
+        assert_eq!(result.unwrap_err(), STOPPED);
+        let (_, answer, _, result) = turn(Some(first.clone()), "Which word did I ask you to remember? Reply with it only.", "FALLBACK", false);
+        result.unwrap();
+        assert!(answer.contains("MANGO-77"));
+        let delete = |id: &str| match provider {
+            Provider::Claude => delete_claude_session(&project, "", id),
+            _ => delete_codex_thread(&project, "", id),
+        };
+        thread::sleep(Duration::from_secs(2));
+        delete(&first).unwrap();
+        delete(&first).expect("already deleted");
+        let (third, answer, _, result) = turn(Some(first.clone()), "WRONG", "Reply with exactly KIWI-5. No tools.", false);
+        result.unwrap();
+        assert!(answer.contains("KIWI-5"));
+        assert_ne!(third, first);
+        thread::sleep(Duration::from_secs(2));
+        delete(&third).unwrap();
+    }
+
+    #[test]
+    #[ignore = "runs against the authenticated Claude Code CLI and uses its account quota"]
+    fn live_claude_session() {
+        live_session(Provider::Claude, "haiku");
+    }
+
+    #[test]
+    #[ignore = "runs against the authenticated Codex CLI and uses its account quota"]
+    fn live_codex_session() {
+        live_session(Provider::Codex, "");
     }
 
     #[test]

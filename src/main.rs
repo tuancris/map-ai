@@ -475,6 +475,8 @@ impl MapAi {
             pinned: false,
             renamed: false,
             previous_sessions: Vec::new(),
+            context_tokens: 0,
+            last_used: 0,
             remote: None,
             turns: Vec::new(),
         });
@@ -867,8 +869,8 @@ impl MapAi {
                 self.remote.forward(*id, index, &event);
                 match event {
                     Event::Update(Update::Session(session)) => {
-                        if matches!(chat.provider, Provider::Grok | Provider::Antigravity) {
-                            chat.remote = Some(session);
+                        if chat.provider != Provider::Free {
+                            chat.use_session(session);
                         }
                     }
                     Event::Update(Update::Delta(text)) => append(&mut turn.answer, &text),
@@ -892,8 +894,10 @@ impl MapAi {
                             self.usage_devices.tokens(&self.root, ctx, chat.provider, email, tokens);
                         }
                     }
+                    Event::Update(Update::Context(tokens)) => chat.context_tokens = tokens,
                     Event::Files(files) => turn.changes = files,
                     Event::Done(result) => {
+                        chat.last_used = usage::now();
                         turn.status = result.err();
                         self.usage.refresh_soon(chat.provider, &chat.profile);
                         finished.push(*id);
@@ -1125,7 +1129,7 @@ impl MapAi {
             self.notice = Some("Tin nhắn đang chờ có tệp đính kèm không còn mở được.".into());
             return false;
         }
-        let private_claude = chat.provider == Provider::Claude;
+        let session = chat.resumable(usage::now());
         #[cfg(target_os = "macos")]
         let mac_prompt = mac_task_prompt(prompt);
         #[cfg(target_os = "macos")]
@@ -1136,8 +1140,10 @@ impl MapAi {
         );
         let prompt = formatted.as_str();
         let fallback_prompt = store::with_recent_history(chat, prompt, paths);
-        let agent_prompt = if private_claude || chat.provider == Provider::Codex || chat.remote.is_none() {
+        let agent_prompt = if session.is_none() {
             fallback_prompt.clone()
+        } else if store::keeps_local_sessions(chat.provider) {
+            store::with_unfinished_turns(chat, prompt, paths)
         } else {
             store::with_paths(prompt, paths)
         };
@@ -1181,13 +1187,8 @@ impl MapAi {
             profile: chat.profile.clone(),
             model: self.turn_model(chat),
             root: self.root.clone(),
-            session: if private_claude || chat.provider == Provider::Codex {
-                None
-            } else {
-                chat.remote.clone()
-            },
+            session: session.clone(),
             track_changes: chat.directory.is_some(),
-            private_claude,
             prompt: agent_prompt,
             fallback_prompt,
             images: message.images.clone(),
@@ -1207,6 +1208,9 @@ impl MapAi {
             .iter_mut()
             .find(|chat| chat.id == id)
             .expect("pending chat");
+        if session.is_none() {
+            chat.retire_session();
+        }
         if chat.turns.is_empty() && !chat.renamed {
             chat.title = message
                 .prompt
@@ -1225,7 +1229,7 @@ impl MapAi {
             answer: String::new(),
             tools: Vec::new(),
             changes: Vec::new(),
-            status: Some("Đang chạy".into()),
+            status: Some(run::RUNNING.into()),
         });
         self.save();
         let ctx = ctx.clone();
@@ -1308,12 +1312,11 @@ impl MapAi {
                 profile: chat.profile.clone(),
                 model,
                 root: self.root.clone(),
-                session: None,
+                session: chat.resumable(usage::now()),
                 prompt: String::new(),
                 fallback_prompt: String::new(),
                 images: Vec::new(),
                 track_changes: chat.directory.is_some(),
-                private_claude: true,
                 tools: self.tools.as_ref().map(|hub| hub.access(chat.id)),
             });
         } else {
@@ -1411,10 +1414,14 @@ impl MapAi {
             .sessions()
             .filter(|session| session.provider == Provider::Codex)
             .collect();
+        let claude: Vec<_> = chat
+            .sessions()
+            .filter(|session| session.provider == Provider::Claude)
+            .collect();
         let has_codex_thread = !codex.is_empty();
         let has_other_thread = chat
             .sessions()
-            .any(|session| session.provider != Provider::Codex)
+            .any(|session| matches!(session.provider, Provider::Grok | Provider::Antigravity))
             || chat.turns.iter().any(|turn| {
                 matches!(
                     turn.provider,
@@ -1431,13 +1438,14 @@ impl MapAi {
                 ui.set_width(390.0);
                 ui.label(design::headline("Xóa cuộc trò chuyện?", 21.0));
                 ui.label(design::note(&chat.title));
-                ui.label(if has_codex_thread {
-                    "Xóa lịch sử trong Map AI và các phiên Codex đã dùng trong chat này."
-                } else if has_other_thread {
-                    "Xóa vĩnh viễn trong Map AI. Phiên đã lưu bên nhà cung cấp cần xóa ở đó."
+                ui.label(if has_codex_thread || !claude.is_empty() {
+                    "Xóa lịch sử trong Map AI và các phiên Claude, Codex của chat này trên máy."
                 } else {
                     "Xóa vĩnh viễn lịch sử trong Map AI."
                 });
+                if has_other_thread {
+                    ui.label(design::note("Phiên Grok, Antigravity đã lưu bên nhà cung cấp cần xóa ở đó."));
+                }
                 ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
                     cancel = ui.add(design::secondary("Hủy")).clicked();
@@ -1454,6 +1462,16 @@ impl MapAi {
             // Kilo conversations live only in Map AI's own folder.
             for session in &free_sessions {
                 free::delete_session(&self.root, session);
+            }
+            if !claude.is_empty() {
+                // A prestarted process may hold one of these sessions.
+                run::drop_spare();
+            }
+            for session in &claude {
+                if let Err(error) = run::delete_claude_session(&self.root, &session.profile, &session.id) {
+                    self.notice = Some(format!("Chưa xóa được phiên Claude nên chat vẫn được giữ. {error}"));
+                    return;
+                }
             }
         }
         if delete && has_codex_thread {
@@ -5143,7 +5161,7 @@ mod queue_tests {
             answer: String::new(),
             tools: vec![],
             changes: vec![],
-            status: Some("Đang chạy".into()),
+            status: Some(run::RUNNING.into()),
         });
         let field = egui::Id::new(("composer", id));
         let images: Vec<_> = (0..7)
@@ -5526,6 +5544,56 @@ mod multi_window_tests {
         // With no secondary windows left, closing root allows exit.
         assert!(!app.promote_first_secondary(&ctx));
 
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    #[ignore = "runs against the authenticated Claude and Codex CLIs and uses their quota"]
+    fn live_chat_continues_its_session_and_switches_agent_with_history() {
+        let (ctx, mut app, root) = test_app("live-continue");
+        let id = app.state.active.unwrap();
+        app.set_chat_account(&ctx, id, Provider::Claude, String::new());
+        let model = ModelChoice { model: "haiku".into(), effort: String::new() };
+        app.state.set_model(Provider::Claude, String::new(), model.clone());
+        let mut say = |app: &mut MapAi, prompt: &str| {
+            app.catalogs.insert((Provider::Claude, String::new()), CatalogState::Ready(Catalog {
+                models: vec![provider::Model { id: "haiku".into(), label: "haiku".into(), efforts: Vec::new(), default_effort: String::new() }],
+                ..Catalog::default()
+            }));
+            app.state.set_model(Provider::Claude, String::new(), model.clone());
+            let message = store::PendingMessage { prompt: prompt.into(), attachments: Vec::new(), images: Vec::new(), from_phone: false };
+            app.enqueue(&ctx, id, message);
+            assert!(app.runners.contains_key(&id), "{:?}", app.notice);
+            while app.runners.contains_key(&id) {
+                app.poll(&ctx);
+                std::thread::sleep(std::time::Duration::from_millis(40));
+            }
+            let chat = app.state.chats.iter().find(|chat| chat.id == id).unwrap();
+            let turn = chat.turns.last().unwrap();
+            eprintln!("{:?} {:?} {:?} {:?} {}", chat.provider, chat.remote, turn.status, turn.answer, chat.context_tokens);
+            assert!(turn.status.is_none() && chat.context_tokens > 0 && chat.last_used > 0);
+            (chat.remote.clone().unwrap(), turn.answer.clone())
+        };
+        let ask = "Which word did I ask you to remember? Reply with it only. No tools.";
+        let (first, _) = say(&mut app, "Remember the word MANGO-77. No tools, no saved memories. Reply OK.");
+        let (again, answer) = say(&mut app, ask);
+        assert_eq!(first, again);
+        assert!(answer.contains("MANGO-77"));
+        app.set_chat_account(&ctx, id, Provider::Codex, String::new());
+        let (_, answer) = say(&mut app, ask);
+        assert!(answer.contains("MANGO-77"));
+        app.set_chat_account(&ctx, id, Provider::Claude, String::new());
+        let (back, _) = say(&mut app, ask);
+        assert_ne!(back, first);
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let sessions: Vec<_> = app.state.chats.iter().find(|chat| chat.id == id).unwrap().sessions().collect();
+        assert_eq!(sessions.len(), 3);
+        for session in sessions {
+            match session.provider {
+                Provider::Claude => run::delete_claude_session(&root, "", &session.id).unwrap(),
+                _ => run::delete_codex_thread(&root, "", &session.id).unwrap(),
+            }
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 

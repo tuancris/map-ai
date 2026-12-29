@@ -59,7 +59,7 @@ In **Tài khoản**, open **Phân tích** next to a signed-in Claude or Codex ac
 
 For a combined view, select the same private shared or synced folder on each desktop under **Thư mục đồng bộ**. Map AI shares device names, local IPs, usage counters, and quota snapshots for tracked accounts. Keep the folder accessible only to the people who should see those statistics. History begins when Map AI starts recording usage.
 
-Switch providers within the same conversation to continue the work. When context needs to move between sessions, Map AI sends up to 96 KiB of history and prioritizes the original request and recent turns. Chats can be renamed, pinned, or deleted from their context menu. Provider-side retention follows each CLI's behavior. Map AI uses temporary Codex sessions and runs Claude Code with `--no-session-persistence`.
+Switch providers within the same conversation to continue the work. When context needs to move between sessions, Map AI sends up to 96 KiB of history and prioritizes the original request and recent turns. Chats can be renamed, pinned, or deleted from their context menu. Consecutive messages to the same agent and account continue its CLI session, so the agent keeps the files and command output it has already read. Claude Code and Codex store those sessions as plain text under their own folders on your machine (`~/.claude`, `~/.codex`, or the account profile folder), and deleting a chat in Map AI deletes them too. Map AI starts a new session from the history after a failed turn, or when a large session has been idle for over an hour. Cursor and Antigravity retention follows each CLI's behavior.
 
 ## Database workspace
 

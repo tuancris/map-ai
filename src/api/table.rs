@@ -109,6 +109,81 @@ fn sheet<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     shown.inner
 }
 
+/// What the copy buttons of a `listing` were asked for.
+pub enum Copy {
+    All,
+    Row(usize),
+}
+
+/// Read-only table with selectable, wrapping text. Columns fit their content
+/// up to `limits` of the width; the last one takes what is left.
+pub fn listing(ui: &mut egui::Ui, names: &[&str], limits: &[f32], rows: &[Vec<&str>]) -> Option<Copy> {
+    const PAD: egui::Vec2 = vec2(12.0, 8.0);
+    let palette = design::colors(ui.ctx());
+    let font = FontId::monospace(12.5);
+    let mut copy = None;
+    sheet(ui, |ui| {
+        let width = ui.available_width();
+        let mut edges = vec![0.0];
+        for (at, limit) in limits.iter().enumerate() {
+            let widest = rows
+                .iter()
+                .map(|row| ui.painter().layout_no_wrap(row[at].to_owned(), font.clone(), palette.ink).size().x)
+                .fold(60.0_f32, f32::max);
+            edges.push(edges[at] + (widest + 2.0 * PAD.x + 8.0).min(width * limit).round());
+        }
+        edges.push((width - END).max(edges[limits.len()] + 60.0));
+        let pen = Stroke::new(1.0_f32, palette.border);
+        let button = |ui: &mut egui::Ui, line: Rect, tip: &str| {
+            let center = pos2(line.right() - END / 2.0 - 2.0, line.top() + ROW / 2.0);
+            let area = Rect::from_center_size(center, vec2(28.0, 28.0));
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
+            design::icon_button(&mut child, Icon::Copy, tip, true).clicked()
+        };
+
+        let (head, _) = ui.allocate_exact_size(vec2(width, ROW), Sense::hover());
+        ui.painter().rect_filled(head, egui::CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 }, palette.side);
+        for (name, left) in names.iter().zip(&edges) {
+            let at = pos2(head.left() + left + PAD.x, head.center().y);
+            ui.painter().text(at, Align2::LEFT_CENTER, *name, design::medium_font(12.0), palette.muted);
+        }
+        if button(ui, head, "Copy tất cả") {
+            copy = Some(Copy::All);
+        }
+        for (index, row) in rows.iter().enumerate() {
+            let cells: Vec<_> = row
+                .iter()
+                .enumerate()
+                .map(|(at, text)| {
+                    let color = if at == 0 { palette.muted } else { palette.ink };
+                    let room = edges[at + 1] - edges[at] - 2.0 * PAD.x;
+                    ui.painter().layout((*text).to_owned(), font.clone(), color, room)
+                })
+                .collect();
+            let tall = cells.iter().map(|galley| galley.size().y).fold(0.0, f32::max);
+            let (line, _) = ui.allocate_exact_size(vec2(width, (tall + 2.0 * PAD.y).max(ROW).round()), Sense::hover());
+            let hot = ui.rect_contains_pointer(line);
+            if hot {
+                let round = if index + 1 == rows.len() { 8 } else { 0 };
+                ui.painter().rect_filled(line, egui::CornerRadius { nw: 0, ne: 0, sw: round, se: round }, palette.hover.gamma_multiply(0.5));
+            }
+            ui.painter().hline(line.x_range(), line.top(), pen);
+            // Every cell starts on the first line, also next to a wrapped one.
+            let first = cells.iter().filter_map(|galley| galley.rows.first()).map(|row| row.height()).fold(0.0, f32::max);
+            let top = line.top() + ((ROW - first) / 2.0).round();
+            for (at, galley) in cells.into_iter().enumerate() {
+                let area = Rect::from_min_size(pos2(line.left() + edges[at] + PAD.x, top), galley.size());
+                let mut child = ui.new_child(egui::UiBuilder::new().id_salt((index, at)).max_rect(area));
+                child.add(egui::Label::new(galley).selectable(true));
+            }
+            if hot && button(ui, line, "Copy giá trị") {
+                copy = Some(Copy::Row(index));
+            }
+        }
+    });
+    copy
+}
+
 impl Row {
     /// On/off box. True when changed.
     fn switch(&mut self, off: &mut bool) -> bool {

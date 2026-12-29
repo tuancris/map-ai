@@ -445,6 +445,8 @@ pub enum Update {
     Session(String),
     Error(String),
     Tokens(u64),
+    /// Tokens held by the agent session after its latest model call.
+    Context(u64),
 }
 
 fn field<'a>(value: &'a Value, key: &str) -> &'a str {
@@ -506,6 +508,17 @@ pub fn parse(provider: Provider, value: &Value, had_text: bool) -> Vec<Update> {
                 }
             }
             "assistant" => {
+                let usage = &value["message"]["usage"];
+                // Subagents have their own context.
+                if value["parent_tool_use_id"].is_null() && usage.is_object() {
+                    let tokens = ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens"]
+                        .iter()
+                        .filter_map(|key| usage[key].as_u64())
+                        .fold(0, u64::saturating_add);
+                    if tokens > 0 {
+                        out.push(Update::Context(tokens));
+                    }
+                }
                 for block in blocks(value) {
                     if field(block, "type") == "tool_use" {
                         push(&mut out, field(block, "name"), Update::Tool);
@@ -514,7 +527,9 @@ pub fn parse(provider: Provider, value: &Value, had_text: bool) -> Vec<Update> {
                 }
             }
             "result" if value["is_error"] == true => {
-                push(&mut out, field(value, "result"), Update::Error);
+                let detail = value["errors"][0].as_str().unwrap_or_default();
+                let result = field(value, "result");
+                push(&mut out, if result.is_empty() { detail } else { result }, Update::Error);
             }
             "result" => push(&mut out, field(value, "result"), Update::Final),
             _ => {}

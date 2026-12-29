@@ -17,6 +17,8 @@ pub struct State {
     /// Workspace shown when the app last closed: "chat", "db", "ssh" or "api".
     pub workspace: String,
     isolated_agent_history: bool,
+    /// Claude and Codex chats continue their saved session (since 0.6.42).
+    continues_sessions: bool,
     pub profiles: Vec<(Provider, String)>,
     pub models: Vec<(Provider, String, ModelChoice)>,
     pub account_emails: Vec<(Provider, String, String)>,
@@ -81,10 +83,14 @@ impl State {
     pub fn detach_sessions(&mut self, provider: Provider, profile: &str) {
         for chat in &mut self.chats {
             if chat.provider == provider && chat.profile == profile {
-                chat.remote = None;
+                chat.retire_session();
             }
-            chat.previous_sessions
-                .retain(|session| session.provider != provider || session.profile != profile);
+            // Claude and Codex sessions are files on this machine: remember them
+            // so deleting the chat still removes them.
+            if !keeps_local_sessions(provider) {
+                chat.previous_sessions
+                    .retain(|session| session.provider != provider || session.profile != profile);
+            }
         }
     }
 
@@ -136,6 +142,11 @@ pub struct Chat {
     pub profile: String,
     pub directory: Option<PathBuf>,
     pub remote: Option<String>,
+    /// Tokens the session in `remote` held after its last turn, and when that was.
+    #[serde(default)]
+    pub context_tokens: u64,
+    #[serde(default)]
+    pub last_used: u64,
     pub turns: Vec<Turn>,
 }
 
@@ -202,11 +213,21 @@ pub fn initialize(dir: &Path) -> io::Result<State> {
                 }
                 state.isolated_agent_history = true;
             }
+            if !state.continues_sessions {
+                // An ID left by an older version misses the turns sent since then.
+                for chat in &mut state.chats {
+                    if keeps_local_sessions(chat.provider) {
+                        chat.retire_session();
+                    }
+                }
+                state.continues_sessions = true;
+            }
             sort_chats(&mut state);
             Ok(state)
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(State {
             isolated_agent_history: true,
+            continues_sessions: true,
             ..State::default()
         }),
         Err(e) => Err(e),
@@ -231,15 +252,52 @@ pub fn sort_chats(state: &mut State) {
 
 impl Chat {
     pub fn switch_agent(&mut self, provider: Provider, profile: String) {
+        self.retire_session();
+        self.provider = provider;
+        self.profile = profile;
+    }
+
+    /// Stops continuing the current session but keeps its ID for deletion.
+    pub fn retire_session(&mut self) {
+        self.context_tokens = 0;
         if let Some(id) = self.remote.take() {
             self.previous_sessions.push(Session {
                 provider: self.provider,
-                profile: std::mem::take(&mut self.profile),
+                profile: self.profile.clone(),
                 id,
             });
         }
-        self.provider = provider;
-        self.profile = profile;
+    }
+
+    /// Records the session a turn runs in.
+    pub fn use_session(&mut self, id: String) {
+        if self.remote.as_ref() != Some(&id) {
+            if keeps_local_sessions(self.provider) {
+                self.retire_session();
+            }
+            self.remote = Some(id);
+        }
+    }
+
+    /// Session the next turn continues. `None` starts a new one from the history.
+    pub fn resumable(&self, now: u64) -> Option<String> {
+        if keeps_local_sessions(self.provider) {
+            // Whatever broke the last turn (a rejected image, a full context) may be
+            // stored in the session and would break every later turn too.
+            let failed = self
+                .turns
+                .last()
+                .and_then(|turn| turn.status.as_deref())
+                .is_some_and(|status| status != crate::run::STOPPED && status != crate::run::RUNNING);
+            // The provider's prompt cache is gone after an hour. Re-reading a large
+            // session then costs more than starting again from the recent history.
+            let cold = self.context_tokens > COLD_CONTEXT_TOKENS
+                && now.saturating_sub(self.last_used) > CACHE_SECONDS;
+            if failed || cold {
+                return None;
+            }
+        }
+        self.remote.clone()
     }
 
     pub fn sessions(&self) -> impl Iterator<Item = Session> + '_ {
@@ -252,6 +310,14 @@ impl Chat {
                 id: id.clone(),
             }))
     }
+}
+
+const COLD_CONTEXT_TOKENS: u64 = 100_000;
+const CACHE_SECONDS: u64 = 3600;
+
+/// Agents whose CLI stores its sessions in files Map AI can delete.
+pub fn keeps_local_sessions(provider: Provider) -> bool {
+    matches!(provider, Provider::Claude | Provider::Codex)
 }
 
 pub fn workspace(root: &Path, chat: &Chat) -> io::Result<PathBuf> {
@@ -307,9 +373,24 @@ pub fn with_paths(prompt: &str, paths: &[PathBuf]) -> String {
     )
 }
 
+/// Prompt for a Claude or Codex session that already holds the finished turns.
+/// A stopped turn may be missing from it, so that part is repeated.
+pub fn with_unfinished_turns(chat: &Chat, prompt: &str, paths: &[PathBuf]) -> String {
+    let prompt = with_paths(prompt, paths);
+    let stopped = chat.turns.iter().rev().take_while(|turn| turn.status.is_some()).count().min(5);
+    if stopped == 0 {
+        return prompt;
+    }
+    let turns: String = chat.turns[chat.turns.len() - stopped..]
+        .iter()
+        .map(|turn| turn_excerpt(turn, chat.provider, 4 * 1024, 12 * 1024))
+        .collect();
+    format!("Stopped before finishing, for context only (you may already have part of this):\n{turns}\nCurrent user request:\n{prompt}")
+}
+
 pub fn with_recent_history(chat: &Chat, prompt: &str, paths: &[PathBuf]) -> String {
     const HISTORY_BYTES: usize = 96 * 1024;
-    const ANCHOR_BYTES: usize = 8 * 1024;
+    const ANCHOR_BYTES: usize = 12 * 1024;
     let prompt = with_paths(prompt, paths);
     let mut snippets = Vec::new();
     let mut remaining = HISTORY_BYTES - ANCHOR_BYTES;
@@ -343,6 +424,34 @@ pub fn with_recent_history(chat: &Chat, prompt: &str, paths: &[PathBuf]) -> Stri
     format!("Previous conversation for context only:\n{history}\nCurrent user request:\n{prompt}")
 }
 
+/// Points the next agent at images from earlier turns without resending them.
+fn image_note(images: &[PathBuf]) -> String {
+    const MAX_BYTES: usize = 3 * 1024;
+    if images.is_empty() {
+        return String::new();
+    }
+    let (mut paths, mut bytes) = (Vec::new(), 0);
+    for image in images.iter().filter(|path| path.is_file()) {
+        let path = image.to_string_lossy();
+        bytes += path.len() + 8;
+        if bytes > MAX_BYTES {
+            break;
+        }
+        paths.push(path);
+    }
+    let hidden = images.len() - paths.len();
+    let mut note = format!("[{} image(s) attached to this message", images.len());
+    if !paths.is_empty() {
+        note.push_str(". Open only if needed: ");
+        note.push_str(&serde_json::to_string(&paths).expect("serializable paths"));
+    }
+    if hidden > 0 {
+        note.push_str(&format!(". {hidden} not listed or no longer on disk"));
+    }
+    note.push_str("]\n");
+    note
+}
+
 fn turn_excerpt(
     turn: &Turn,
     provider: Provider,
@@ -373,6 +482,9 @@ fn turn_excerpt(
             excerpt.push_str("…");
         }
         excerpt.push('\n');
+        if label == "User" {
+            excerpt.push_str(&image_note(&turn.images));
+        }
     }
     excerpt
 }
@@ -494,6 +606,86 @@ mod tests {
         assert!(prompt.ends_with("Mã gì?"));
     }
 
+    fn chat(provider: &str, turns: usize) -> Chat {
+        let turns: Vec<_> = (0..turns)
+            .map(|i| serde_json::json!({"prompt":format!("hỏi-{i}"),"answer":format!("đáp-{i}"),"tools":[],"status":null}))
+            .collect();
+        serde_json::from_value(serde_json::json!({
+            "id":1,"title":"T","provider":provider,"profile":"","directory":null,"remote":"s1","turns":turns
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn claude_and_codex_continue_unless_the_session_failed_or_went_cold() {
+        for provider in ["Claude", "Codex"] {
+            let mut chat = chat(provider, 2);
+            chat.last_used = 1_000;
+            chat.context_tokens = 500_000;
+            assert_eq!(chat.resumable(1_000 + 3_600).as_deref(), Some("s1"));
+            assert_eq!(chat.resumable(1_000 + 3_601), None, "large and cold");
+            chat.context_tokens = 90_000;
+            assert_eq!(chat.resumable(900_000).as_deref(), Some("s1"), "small session");
+            chat.turns[1].status = Some(crate::run::STOPPED.into());
+            assert_eq!(chat.resumable(2_000).as_deref(), Some("s1"), "stopped by the user");
+            chat.turns[1].status = Some("API Error: 400".into());
+            assert_eq!(chat.resumable(2_000), None, "failed turn");
+        }
+        let mut cursor = chat("Cursor", 1);
+        cursor.turns[0].status = Some("lỗi".into());
+        assert_eq!(cursor.resumable(900_000).as_deref(), Some("s1"));
+    }
+
+    #[test]
+    fn continued_prompt_repeats_only_stopped_turns() {
+        let mut chat = chat("Claude", 3);
+        assert_eq!(with_unfinished_turns(&chat, "mới", &[]), "mới");
+        chat.turns[2].status = Some(crate::run::STOPPED.into());
+        let prompt = with_unfinished_turns(&chat, "mới", &[]);
+        assert!(prompt.contains("hỏi-2") && prompt.contains("đáp-2") && prompt.ends_with("mới"));
+        assert!(!prompt.contains("hỏi-1"));
+    }
+
+    #[test]
+    fn every_replaced_session_is_kept_for_deletion() {
+        let mut state = State { chats: vec![chat("Claude", 1)], ..State::default() };
+        state.chats[0].use_session("s1".into());
+        assert!(state.chats[0].previous_sessions.is_empty());
+        state.chats[0].use_session("s2".into());
+        state.detach_sessions(Provider::Claude, "");
+        assert!(state.chats[0].remote.is_none());
+        state.chats[0].use_session("s3".into());
+        state.chats[0].switch_agent(Provider::Codex, String::new());
+        let ids: Vec<_> = state.chats[0].sessions().map(|session| session.id).collect();
+        assert_eq!(ids, ["s1", "s2", "s3"]);
+    }
+
+    #[test]
+    fn a_session_id_from_an_older_version_is_not_continued() {
+        let root = std::env::temp_dir().join(format!("mapai-continue-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        save(&root, &State { chats: vec![chat("Claude", 1)], isolated_agent_history: true, ..State::default() }).unwrap();
+        let mut state = initialize(&root).unwrap();
+        assert!(state.chats[0].remote.is_none());
+        assert_eq!(state.chats[0].sessions().next().unwrap().id, "s1");
+        state.chats[0].use_session("s2".into());
+        save(&root, &state).unwrap();
+        assert_eq!(initialize(&root).unwrap().chats[0].remote.as_deref(), Some("s2"));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn history_points_at_images_of_earlier_turns() {
+        let image = std::env::temp_dir().join(format!("mapai-old-image-{}.jpg", std::process::id()));
+        fs::write(&image, [1]).unwrap();
+        let mut chat = chat("Claude", 1);
+        chat.turns[0].images = vec![image.clone(), PathBuf::from("/gone/x.jpg")];
+        let prompt = with_recent_history(&chat, "mới", &[]);
+        fs::remove_file(&image).unwrap();
+        assert!(prompt.contains("[2 image(s) attached") && prompt.contains("mapai-old-image-"));
+        assert!(prompt.contains("1 not listed") && !prompt.contains("/gone/x.jpg"));
+    }
+
     #[test]
     fn model_preferences_survive_reload_and_are_separate_per_account() {
         let mut state = State::default();
@@ -532,6 +724,8 @@ mod tests {
                 profile: String::new(),
                 directory: None,
                 remote: None,
+                context_tokens: 0,
+                last_used: 0,
                 turns: vec![Turn {
                     prompt: "fixture".into(),
                     provider: Some(Provider::Claude),
