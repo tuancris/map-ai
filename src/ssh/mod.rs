@@ -888,7 +888,14 @@ impl Workspace {
                 ui.spacing_mut().item_spacing.x = gap;
                 for host in row {
                     let (rect, response) = ui.allocate_exact_size(vec2(card_w, card_h), Sense::click());
-                    let hovered = response.hovered();
+                    // Always registered, drawn only while the card is in use. The
+                    // button takes the hover from the card below it, so creating it
+                    // only on card hover would make it flicker and miss clicks.
+                    let button = Rect::from_center_size(pos2(rect.right() - 24.0, rect.center().y), vec2(28.0, 28.0));
+                    let edit = ui.interact(button, ui.id().with(("ssh-host-edit", host.id)), Sense::click());
+                    edit.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Sửa máy chủ"));
+                    let edit_active = edit.hovered() || edit.has_focus();
+                    let hovered = response.hovered() || edit_active || response.context_menu_opened();
                     let t = ui.ctx().animate_bool_with_time(response.id.with("hover"), hovered, 0.12);
                     if t > 0.0 {
                         let shadow = design::soft_shadow();
@@ -932,13 +939,14 @@ impl Workspace {
                             state_color(&tab.state, palette),
                         );
                     }
-                    let mut edit_clicked = false;
-                    if hovered || response.context_menu_opened() {
-                        let button = Rect::from_center_size(pos2(rect.right() - 24.0, rect.center().y), vec2(28.0, 28.0));
-                        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(button));
-                        edit_clicked = design::icon_button(&mut child, Icon::Edit, "Sửa máy chủ", true).clicked();
+                    if hovered {
+                        if edit_active {
+                            ui.painter().rect_filled(button, design::RADIUS, palette.hover);
+                        }
+                        design::paint_icon(ui.painter(), button.shrink(6.0), Icon::Edit, if edit_active { palette.ink } else { palette.muted });
                     }
-                    if edit_clicked {
+                    let edit = edit.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Sửa máy chủ");
+                    if edit.clicked() {
                         acts.push(Act::Edit(host.id));
                     } else if response.clicked() {
                         acts.push(Act::Open(host.id));
@@ -2305,5 +2313,151 @@ fn fill_password(tab: &mut Tab, host: &Host, vault: &mut Vault) {
             tab.view.send(bytes);
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, Modifiers, PointerButton, Pos2};
+
+    const SCREEN: egui::Vec2 = vec2(1080.0, 740.0);
+
+    struct Screen {
+        ctx: egui::Context,
+        ssh: Workspace,
+        root: std::path::PathBuf,
+        time: f64,
+    }
+
+    impl Screen {
+        fn new(name: &str) -> Self {
+            let root = std::env::temp_dir().join(format!("mapai-ssh-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            let ctx = egui::Context::default();
+            design::configure(&ctx);
+            let mut ssh = Workspace::new(&root);
+            ssh.hosts.hosts = (1..=5)
+                .map(|id| Host {
+                    id,
+                    label: format!("HRM DB {id}"),
+                    user: "shidev".into(),
+                    address: "10.252.0.8".into(),
+                    ..Default::default()
+                })
+                .collect();
+            let mut screen = Self { ctx, ssh, root, time: 0.0 };
+            for _ in 0..3 {
+                screen.frame(vec![]);
+            }
+            screen
+        }
+
+        fn frame(&mut self, events: Vec<Event>) -> (egui::FullOutput, Vec<Act>) {
+            self.time += 1.0 / 60.0;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SCREEN)),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            let mut acts = Vec::new();
+            let output = self.ctx.clone().run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| self.ssh.home(ui, &mut acts));
+            });
+            (output, acts)
+        }
+
+        /// Cards as drawn: every bordered 74 pt high rectangle.
+        fn cards(&mut self) -> Vec<Rect> {
+            let (output, _) = self.frame(vec![]);
+            let mut cards: Vec<Rect> = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Rect(r) if (r.rect.height() - 74.0).abs() < 0.1 && r.stroke.width > 0.0 => Some(r.rect),
+                    _ => None,
+                })
+                .collect();
+            cards.sort_by(|a, b| (a.top(), a.left()).partial_cmp(&(b.top(), b.left())).unwrap());
+            assert_eq!(cards.len(), 5);
+            cards
+        }
+
+        fn click(&mut self, at: Pos2) -> Vec<Act> {
+            let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            let mut acts = Vec::new();
+            for events in [vec![Event::PointerMoved(at)], vec![], vec![button(true)], vec![], vec![button(false)], vec![]] {
+                acts.extend(self.frame(events).1);
+            }
+            acts
+        }
+    }
+
+    impl Drop for Screen {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn pencil(card: Rect) -> Rect {
+        Rect::from_center_size(pos2(card.right() - 24.0, card.center().y), vec2(28.0, 28.0))
+    }
+
+    /// Something (the icon) is painted entirely inside the button.
+    fn pencil_shown(output: &egui::FullOutput, card: Rect) -> bool {
+        let area = pencil(card).expand(0.5);
+        output.shapes.iter().any(|shape| {
+            let bounds = shape.shape.visual_bounding_rect();
+            bounds.is_positive() && area.contains_rect(bounds)
+        })
+    }
+
+    #[test]
+    fn edit_button_stays_put_under_the_pointer() {
+        let mut screen = Screen::new("hover");
+        let cards = screen.cards();
+        for card in cards {
+            // Resting on the button, long enough for the tooltip to open too.
+            let at = pencil(card).center();
+            screen.frame(vec![Event::PointerMoved(at)]);
+            screen.frame(vec![]);
+            for frame in 0..120 {
+                let (output, _) = screen.frame(vec![]);
+                assert!(pencil_shown(&output, card), "button vanished in frame {frame}");
+                assert_eq!(output.platform_output.cursor_icon, egui::CursorIcon::PointingHand);
+            }
+            // Moving across the whole card, on and off the button.
+            let mut x = card.left() + 2.0;
+            screen.frame(vec![Event::PointerMoved(pos2(x, at.y))]);
+            while x < card.right() - 1.0 {
+                x += 1.0;
+                let (output, _) = screen.frame(vec![Event::PointerMoved(pos2(x, at.y))]);
+                assert!(pencil_shown(&output, card), "button vanished at x = {x}");
+            }
+        }
+        // Gone once the pointer leaves.
+        let card = screen.cards()[0];
+        screen.frame(vec![Event::PointerMoved(pos2(5.0, 700.0))]);
+        screen.frame(vec![]);
+        assert!(!pencil_shown(&screen.frame(vec![]).0, card));
+    }
+
+    #[test]
+    fn edit_button_edits_and_the_rest_of_the_card_connects() {
+        let mut screen = Screen::new("click");
+        for (index, card) in screen.cards().into_iter().enumerate() {
+            let id = index as u64 + 1;
+            let button = pencil(card);
+            for at in [button.center(), button.min + vec2(2.0, 2.0), button.max - vec2(2.0, 2.0)] {
+                let acts = screen.click(at);
+                assert!(matches!(acts[..], [Act::Edit(host)] if host == id), "{} acts at {at:?}", acts.len());
+                screen.time += 1.0;
+            }
+            let acts = screen.click(card.center());
+            assert!(matches!(acts[..], [Act::Open(host)] if host == id));
+            screen.time += 1.0;
+        }
     }
 }
